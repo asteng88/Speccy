@@ -1,0 +1,14 @@
+# Intermediate Level Geography
+
+- **Tape File**: `I/Intermediate Level Geography - Side 2.tzx`
+- **ZXDB ID**: `11804`
+- **Genre**: General: Education
+- **Machine**: ZX-Spectrum 48K
+- **Max Players**: 1
+- **Source**: ZXSR Magazine Review
+
+## Keys to Start the Game
+- Press 0, 1, SPACE, or ENTER (or S / P) on the title screen to start
+
+## Keys to Play the Game
+- Keyboard Controls: clearly described both on the screen and in the booklet

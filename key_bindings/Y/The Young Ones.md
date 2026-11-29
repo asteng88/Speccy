@@ -1,0 +1,20 @@
+# The Young Ones
+
+- **Tape File**: `Y/The Young Ones.tzx`
+- **ZXDB ID**: `5833`
+- **Genre**: Adventure Game: Graphic
+- **Machine**: ZX-Spectrum 48K
+- **Max Players**: 1
+- **Source**: ZXSR Magazine Review, ZXDB Control Option Tags
+
+## Keys to Start the Game
+- Title menu: Select Keyboard / Joystick option (1-5) or press 0 / SPACE / ENTER to start
+
+## Keys to Play the Game
+- Keyboard Controls: P page up menu, ENTER page down menu, 0 to select
+- Cursor / Protek / AGF Joystick (5=Left, 6=Down, 7=Up, 8=Right, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+
+## Supported Joysticks & Control Options
+- Cursor / Protek / AGF Joystick (5=Left, 6=Down, 7=Up, 8=Right, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)

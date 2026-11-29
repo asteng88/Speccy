@@ -1,0 +1,1054 @@
+{
+  "version": 1,
+  "source": "ZXDB / Spectrum Computing Code Sheets + Lenslok + Verified Bypass POKEs",
+  "entries": [
+    {
+      "zxdb_id": 56,
+      "title": "ACE",
+      "aliases": [
+        "ACE",
+        "A.C.E.",
+        "Air Combat Emulator"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "ace",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection. Open the built-in Lenslok Prism Decoder when prompted."
+    },
+    {
+      "zxdb_id": 142,
+      "title": "Ali-Bebe",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/142_Ali_Bebe_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 301,
+      "title": "Astronut",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/301_Astronut_1.png"
+      ],
+      "texts": [
+        "sheets/301_Astronut_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 305,
+      "title": "ATF",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/305_ATF_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 24589,
+      "title": "Aunt Velma Is Coming to Tea",
+      "aliases": [
+        "Aunt Velma"
+      ],
+      "kind": "manual_code",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Security entry code from the original cassette inlay: 171."
+    },
+    {
+      "zxdb_id": 348,
+      "title": "Avalon",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/348_Avalon_1.md"
+      ],
+      "bypasses": [
+        {
+          "label": "Remove Protection System",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 62353,
+              "value": 26,
+              "orig": 0
+            },
+            {
+              "bank": 8,
+              "addr": 62354,
+              "value": 191,
+              "orig": 0
+            }
+          ],
+          "verify_bytes": [
+            [
+              62352,
+              194
+            ],
+            [
+              62355,
+              193
+            ],
+            [
+              62356,
+              16
+            ],
+            [
+              62357,
+              186
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 376,
+      "title": "Backpackers Guide to the Universe",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/376_Backpackers_Guide_to_the_Universe_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Entry Password Always Correct",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 24316,
+              "value": 24,
+              "orig": 40
+            }
+          ],
+          "verify_bytes": [
+            [
+              24314,
+              95
+            ],
+            [
+              24315,
+              186
+            ],
+            [
+              24317,
+              3
+            ],
+            [
+              24318,
+              16
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 477,
+      "title": "BC's Quest for Tires",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/477_BC_s_Quest_for_Tires_1.png"
+      ],
+      "texts": [
+        "sheets/477_BC_s_Quest_for_Tires_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 7980,
+      "title": "Blast!",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/7980_Blast_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 611,
+      "title": "Bobsleigh",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/611_Bobsleigh_1.md",
+        "sheets/611_Bobsleigh_2.md"
+      ],
+      "bypasses": [
+        {
+          "label": "Protection Code Always Correct",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 59715,
+              "value": 24,
+              "orig": 40
+            }
+          ],
+          "verify_bytes": [
+            [
+              59712,
+              225
+            ],
+            [
+              59713,
+              229
+            ],
+            [
+              59714,
+              59
+            ],
+            [
+              59716,
+              4
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 1436,
+      "title": "Donald's Alphabet Chase",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/1436_Donald_s_Alphabet_Chase_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 1503,
+      "title": "Dragontorc",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/1503_Dragontorc_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 1601,
+      "title": "Elite",
+      "aliases": [
+        "Elite",
+        "Elite (Firebird)",
+        "Elite 48K",
+        "Elite 128K"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "elite",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection. Open the built-in Lenslok Prism Decoder when the scrambled 2-letter graphic appears."
+    },
+    {
+      "zxdb_id": 1702,
+      "title": "F-15 Strike Eagle",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/1702_F_15_Strike_Eagle_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Protection Code Killer",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 46816,
+              "value": 0,
+              "orig": 249
+            },
+            {
+              "bank": 8,
+              "addr": 46820,
+              "value": 0,
+              "orig": 192
+            }
+          ],
+          "verify_bytes": [
+            [
+              46815,
+              40
+            ],
+            [
+              46817,
+              190
+            ],
+            [
+              46818,
+              62
+            ],
+            [
+              46819,
+              2
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 1704,
+      "title": "F-16 Combat Pilot",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/1704_F_16_Combat_Pilot_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Protection Password Always Correct",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 20901,
+              "value": 24,
+              "orig": 32
+            },
+            {
+              "bank": 8,
+              "addr": 20902,
+              "value": 18,
+              "orig": 29
+            }
+          ],
+          "verify_bytes": [
+            [
+              20900,
+              189
+            ],
+            [
+              20903,
+              221
+            ],
+            [
+              20904,
+              126
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2040,
+      "title": "Giant's Revenge",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/2040_Giant_s_Revenge_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2084,
+      "title": "Golden Basket",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/2084_Golden_Basket_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2574,
+      "title": "Jai Alai",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 25226,
+      "title": "Jet Set Chile",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/25226_Jet_Set_Chile_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2589,
+      "title": "Jet Set Willy",
+      "aliases": [
+        "Jet Set Willy",
+        "Jet Set Willy (Software Projects)"
+      ],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/2589_Jet_Set_Willy_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Skip Colour Code Screen (Instant Entry)",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 34483,
+              "value": 195,
+              "orig": 202
+            },
+            {
+              "bank": 8,
+              "addr": 34493,
+              "value": 195,
+              "orig": 202
+            }
+          ],
+          "verify_bytes": [
+            [
+              34484,
+              202
+            ],
+            [
+              34485,
+              135
+            ],
+            [
+              34494,
+              202
+            ],
+            [
+              34495,
+              135
+            ]
+          ],
+          "jump_if_pc_in": [
+            34476,
+            34761
+          ],
+          "jump_pc": 34762,
+          "jump_sp": 23550
+        }
+      ],
+      "note": "Look up the requested grid coordinate (A1-I20) on the Colour Code Card and enter the 4 corresponding colour numbers (1-8)."
+    },
+    {
+      "zxdb_id": 2595,
+      "title": "Jet Set Willy II",
+      "aliases": [
+        "Jet Set Willy 2",
+        "Jet Set Willy II",
+        "Jet Set Willy II - The Final Frontier"
+      ],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/2595_Jet_Set_Willy_II_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": "Look up the colour-code grid coordinate on the Jet Set Willy II code sheet."
+    },
+    {
+      "zxdb_id": 11293,
+      "title": "Jewels of Darkness",
+      "aliases": [
+        "Jewels of Darkness",
+        "Colossal Adventure",
+        "Adventure Quest",
+        "Dungeon Adventure"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "jewels_of_darkness",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection."
+    },
+    {
+      "zxdb_id": 11843,
+      "title": "Learning with Leeper",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/11843_Learning_with_Leeper_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2912,
+      "title": "Lode Runner",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/2912_Lode_Runner_1.png"
+      ],
+      "texts": [
+        "sheets/2912_Lode_Runner_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2919,
+      "title": "Lombrix",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/2919_Lombrix_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 2957,
+      "title": "Macadam Bumper",
+      "aliases": [
+        "Macadam Bumper"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "macadam_bumper",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Some releases use Lenslok optical prism protection."
+    },
+    {
+      "zxdb_id": 3263,
+      "title": "Moon Cresta",
+      "aliases": [
+        "Moon Cresta",
+        "Mooncresta"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "moon_cresta",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection."
+    },
+    {
+      "zxdb_id": 3420,
+      "title": "Night Gunner",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/3420_Night_Gunner_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Bypass Security Check",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 24001,
+              "value": 195,
+              "orig": 62
+            },
+            {
+              "bank": 8,
+              "addr": 24002,
+              "value": 194,
+              "orig": 3
+            },
+            {
+              "bank": 8,
+              "addr": 24003,
+              "value": 94,
+              "orig": 211
+            }
+          ],
+          "verify_bytes": [
+            [
+              24000,
+              243
+            ],
+            [
+              24004,
+              254
+            ],
+            [
+              24005,
+              62
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 10883,
+      "title": "Operation Berlin",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/10883_Operation_Berlin_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 10884,
+      "title": "Operation Stallion",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/10884_Operation_Stallion_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 3811,
+      "title": "Poli Diaz",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/3811_Poli_Diaz_1.md"
+      ],
+      "bypasses": [
+        {
+          "label": "Entry Password Always Correct",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 63192,
+              "value": 0,
+              "orig": 171
+            }
+          ],
+          "verify_bytes": [
+            [
+              63191,
+              32
+            ],
+            [
+              63193,
+              62
+            ],
+            [
+              63194,
+              126
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 3818,
+      "title": "Poogaboo",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/3818_Poogaboo_1.png",
+        "sheets/3818_Poogaboo_2.png",
+        "sheets/3818_Poogaboo_3.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 9397,
+      "title": "Pro Skateboard Simulator",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/9397_Pro_Skateboard_Simulator_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 9395,
+      "title": "Pro Tennis Simulator",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/9395_Pro_Tennis_Simulator_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 4106,
+      "title": "Rescate en el Golfo",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/4106_Rescate_en_el_Golfo_1.png"
+      ],
+      "texts": [],
+      "bypasses": [
+        {
+          "label": "Unlock Entry Password",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 37088,
+              "value": 0,
+              "orig": 171
+            }
+          ],
+          "verify_bytes": [
+            [
+              37087,
+              32
+            ],
+            [
+              37089,
+              62
+            ],
+            [
+              37090,
+              126
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 4198,
+      "title": "Rocky",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/4198_Rocky_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 4559,
+      "title": "Sky Runner",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/4559_Sky_Runner_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 5168,
+      "title": "Teenage Mutant Hero Turtles",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/5168_Teenage_Mutant_Hero_Turtles_1.png"
+      ],
+      "texts": [
+        "sheets/5168_Teenage_Mutant_Hero_Turtles_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 5170,
+      "title": "Teenage Mutant Hero Turtles - The Coin-Op",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/5170_Teenage_Mutant_Hero_Turtles_The_Coin_Op_1.md"
+      ],
+      "bypasses": [
+        {
+          "label": "Accept Any Code Input",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 36726,
+              "value": 201,
+              "orig": 194
+            }
+          ],
+          "verify_bytes": [
+            [
+              36724,
+              126
+            ],
+            [
+              36725,
+              187
+            ],
+            [
+              36727,
+              128
+            ],
+            [
+              36728,
+              143
+            ]
+          ]
+        }
+      ],
+      "note": ""
+    },
+    {
+      "zxdb_id": 7915,
+      "title": "The Art Studio",
+      "aliases": [
+        "Art Studio",
+        "The Art Studio",
+        "OCP Art Studio"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "art_studio",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection."
+    },
+    {
+      "zxdb_id": 1468,
+      "title": "The Double",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/1468_The_Double_1.png"
+      ],
+      "texts": [],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 6391,
+      "title": "The Graphic Adventure Creator",
+      "aliases": [
+        "Graphic Adventure Creator",
+        "The Graphic Adventure Creator",
+        "GAC"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "gac",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection."
+    },
+    {
+      "zxdb_id": 2362,
+      "title": "The House Jack Built",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/2362_The_House_Jack_Built_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 3055,
+      "title": "The Master",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [
+        "sheets/3055_The_Master_1.png"
+      ],
+      "texts": [
+        "sheets/3055_The_Master_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 3650,
+      "title": "The Penetrator",
+      "aliases": [],
+      "kind": "code_sheet",
+      "lenslok_preset": null,
+      "images": [],
+      "texts": [
+        "sheets/3650_The_Penetrator_1.md"
+      ],
+      "bypasses": [],
+      "note": ""
+    },
+    {
+      "zxdb_id": 6814,
+      "title": "The Price of Magik",
+      "aliases": [
+        "The Price of Magik",
+        "Price of Magik"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "price_of_magik",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection when starting/restoring."
+    },
+    {
+      "zxdb_id": 5317,
+      "title": "Tomahawk",
+      "aliases": [
+        "Tomahawk",
+        "Tomahawk (Digital Integration)"
+      ],
+      "kind": "code_sheet_and_lenslok",
+      "lenslok_preset": "tomahawk",
+      "images": [],
+      "texts": [
+        "sheets/5317_Tomahawk_1.md"
+      ],
+      "bypasses": [
+        {
+          "label": "Remove Lenslok Protection (Tape)",
+          "pokes": [
+            {
+              "bank": 8,
+              "addr": 58050,
+              "value": 1,
+              "orig": 205
+            },
+            {
+              "bank": 8,
+              "addr": 58051,
+              "value": 66,
+              "orig": 41
+            },
+            {
+              "bank": 8,
+              "addr": 58052,
+              "value": 99,
+              "orig": 231
+            },
+            {
+              "bank": 8,
+              "addr": 58053,
+              "value": 197,
+              "orig": 205
+            },
+            {
+              "bank": 8,
+              "addr": 58054,
+              "value": 241,
+              "orig": 91
+            },
+            {
+              "bank": 8,
+              "addr": 58055,
+              "value": 193,
+              "orig": 230
+            },
+            {
+              "bank": 8,
+              "addr": 58056,
+              "value": 201,
+              "orig": 205
+            }
+          ],
+          "verify_bytes": [
+            [
+              58047,
+              205
+            ],
+            [
+              58048,
+              83
+            ],
+            [
+              58049,
+              231
+            ]
+          ]
+        }
+      ],
+      "note": "Uses Lenslok optical prism protection (tape) or the code sheet (disk/re-release). Open the Lenslok Decoder or Code Sheet."
+    },
+    {
+      "zxdb_id": 5436,
+      "title": "TT Racer",
+      "aliases": [
+        "TT Racer",
+        "T.T. Racer"
+      ],
+      "kind": "lenslok",
+      "lenslok_preset": "tt_racer",
+      "images": [],
+      "texts": [],
+      "bypasses": [],
+      "note": "Uses Lenslok optical prism protection. Open the built-in Lenslok Prism Decoder when prompted."
+    }
+  ]
+}

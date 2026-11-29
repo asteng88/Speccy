@@ -1,0 +1,3 @@
+[submodule "vendor/jnext"]
+	path = vendor/jnext
+	url = https://github.com/jorgegv/jnext.git

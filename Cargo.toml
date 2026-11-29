@@ -1,0 +1,24 @@
+[package]
+name = "ultimate-zx-collection"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+modernrust = { git = "https://github.com/asteng88/ModernRust.git", branch = "main" }
+z80emu = "0.11"
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+cpal = "0.15"
+libz-sys = { version = "1", features = ["static"] }
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[profile.release]
+opt-level = 3
+
+[profile.dev]
+opt-level = 2

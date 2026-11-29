@@ -1,0 +1,14 @@
+# Endzone - 90f Rosters
+
+- **Tape File**: `E/Endzone - 90f Rosters - Side 1.tzx`
+- **ZXDB ID**: `14046`
+- **Genre**: Sport Game: Management
+- **Machine**: ZX-Spectrum 128K
+- **Max Players**: 1
+- **Source**: ZXDB Genre Profile
+
+## Keys to Start the Game
+- Press 0, 1, SPACE, or ENTER (or S / P) on the title screen to start
+
+## Keys to Play the Game
+- Menu / Prompt Controls: Number keys (1-9, 0), Letter keys (A-Z / Y/N), Cursor keys (5=Left, 6=Down, 7=Up, 8=Right), and ENTER / SPACE

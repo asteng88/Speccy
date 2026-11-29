@@ -1,0 +1,33 @@
+# Psycho Hopper
+
+- **Tape File**: `P/Psycho Hopper.tzx`
+- **ZXDB ID**: `3919`
+- **Genre**: Arcade Game: Shoot-em-up
+- **Machine**: ZX-Spectrum 48K
+- **Max Players**: 1
+- **Source**: Official Manual/Instructions (ZXDB), ZXDB Control Option Tags
+
+## Keys to Start the Game
+- Title menu: Press 0 / 1 / SPACE / ENTER to start (or press K / D / 1-5 to select or redefine keys)
+
+## Keys to Play the Game
+- Sinclair Interface 2 Port 2 / Right (6=Left, 7=Right, 8=Down, 9=Up, 0=Fire)
+- Cursor / Protek / AGF Joystick (5=Left, 6=Down, 7=Up, 8=Right, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+- Redefinable keys (select Define Keys on title menu)
+- CONTROLS
+- Left/Right to face Left/Right
+- Fire to shoot
+- Down to increase height of bounce
+- Up to reduce height of bounce
+- MAIN BLURB
+- Strange things happen in the world of Dreams (a small planetoid about half a light year
+- from the centre of the Belt of Unreality, second on the left past Andromeda and keep going
+- for two parsecs). Strong improbability fields wash the planet’s surface and make Dreams
+- a rich person’s playground - ideal for taking adventure holidays with a difference.
+
+## Supported Joysticks & Control Options
+- Sinclair Interface 2 Port 2 / Right (6=Left, 7=Right, 8=Down, 9=Up, 0=Fire)
+- Cursor / Protek / AGF Joystick (5=Left, 6=Down, 7=Up, 8=Right, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+- Redefinable keys (select Define Keys on title menu)

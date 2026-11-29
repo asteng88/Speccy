@@ -1,0 +1,25 @@
+# Laserwarp
+
+- **Tape File**: `L/Laserwarp.tzx`
+- **ZXDB ID**: `2819`
+- **Genre**: Arcade Game: Shoot-em-up
+- **Machine**: ZX-Spectrum 48K
+- **Max Players**: 1
+- **Source**: Official Manual/Instructions (ZXDB), ZXSR Magazine Review, ZXDB Control Option Tags
+
+## Keys to Start the Game
+- Title menu: Press 0 / 1 / SPACE / ENTER to start (or press K / D / 1-5 to select or redefine keys)
+
+## Keys to Play the Game
+- Keyboard Controls: S/D left/right, ENTER = fire
+- Sinclair Interface 2 Port 2 / Right (6=Left, 7=Right, 8=Down, 9=Up, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+- Redefinable keys (select Define Keys on title menu)
+- 1. Joysticks - Kempston Joystick or similar
+- 2. Default Keys - This automatically sets S - Left; D - Right; ENTER - Fire
+- 3. Define Keys  - Allows you to define your preferred keys. Will also allow you to use any
+
+## Supported Joysticks & Control Options
+- Sinclair Interface 2 Port 2 / Right (6=Left, 7=Right, 8=Down, 9=Up, 0=Fire)
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+- Redefinable keys (select Define Keys on title menu)

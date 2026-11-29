@@ -1,0 +1,15 @@
+# Invasores del Espacio + Galaxian
+
+- **Tape File**: `SPA2/Compilations/Invasores Del Espacio & Galaxian (Investronica).tzx`
+- **ZXDB ID**: `12300`
+- **Genre**: Compilation
+- **Machine**: ZX-Spectrum 16K
+- **Max Players**: 1
+- **Source**: ZXDB Compilation/Covertape Contents
+
+## Keys to Start the Game
+- Press 0, 1, SPACE, or ENTER (or S / P) on the title screen to start
+
+## Keys to Play the Game
+- [Invaders] Fire		- SPACE; Left		- CAPS SHIFT
+- [Galaxians] Fire            - SPACE; Left            - CAPS SHIFT

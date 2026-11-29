@@ -1,0 +1,27 @@
+# Shark Attack
+
+- **Tape File**: `S/Shark Attack.tzx`
+- **ZXDB ID**: `4451`
+- **Genre**: Arcade Game: Action
+- **Machine**: ZX-Spectrum 16K
+- **Max Players**: 2
+- **Source**: Official Manual/Instructions (ZXDB), ZXDB Control Option Tags
+
+## Keys to Start the Game
+- Title menu: Select Keyboard / Joystick option (1-5) or press 0 / SPACE / ENTER to start
+
+## Keys to Play the Game
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)
+- CONTROLS:
+- P or 7 = RIGHT.			I or 6 = LEFT.
+- Q or 9 = UP.			Z or 8 = DOWN.
+- OR USE JOYSTICK. (KEMPTON OR SINCLAIR)
+- THIS CASSETTE CONTAINS ONE VERY HIGH QUALITY COPY OF THE PROGRAM. IF YOU HAVE ANY PROBLEMS LOADING THE PROGRAM,
+- THEN RETURN IT TO ROMIK SOFTWARE LTD., AT THE ADDRESS OVERLEAF WITHIN TWO WEEKS OF PURCHASE, WITH PROOF OF
+- PURCHASE, FOR IMMEDIATE REPLACEMENT. PLEASE ENSURE BEFORE LOADING ANY PROGRAM THAT THE HEADS OF YOUR CASSETTE
+- DECK ARE CLEAN AND DEMAGNETISED. WE RESERVE THE RIGHT TO SLIGHTLY ALTER THE PROGRAM FROM THIS INSERT.
+- THE PROGRAM ON THIS CASSETTE IS THE COPYRIGHT OF ROMIK SOFTWARE LIMITED
+- NO UNAUTHORISED REPRODUCTION, HIRING OR RESALE OF THE PROGRAM OR PACKAGING IS PERMITTED.
+
+## Supported Joysticks & Control Options
+- Kempston Joystick (Port $1F: Up/Down/Left/Right/Fire)

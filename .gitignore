@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.res
+
+# User runtime caches, screenshots, and local settings
+/media_cache/
+/shots/
+/dist/
+user_settings.json
+vault_cache.json
+media_index.json
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE / editor state
+.vscode/
+.idea/
+*.swp
