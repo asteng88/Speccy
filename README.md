@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/splash.png" alt="Speccy - ZX Spectrum Vault by Station 88 Retro" width="100%" />
+  <img src="assets/splash.png" alt="Speccy by Station 88 Retro" width="100%" />
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/asteng88/Speccy/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/version-1.0.0-brightgreen?style=for-the-badge" alt="Version 1.0.0" /></a>
+  <a href="https://github.com/asteng88/Speccy/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/version-1.0.1-brightgreen?style=for-the-badge" alt="Version 1.0.1" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=for-the-badge" alt="Windows x64" />
   <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20egui-orange?style=for-the-badge" alt="Built with Rust + egui" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=for-the-badge" alt="GPLv3 License" /></a>
@@ -48,7 +48,7 @@
 ## Quick Start (Windows)
 
 ### Option 1 - Download Release Binary (Recommended)
-1. Download **`Speccy-v1.0.0-windows-x64.zip`** from the [v1.0.0 Release page](https://github.com/asteng88/Speccy/releases/tag/v1.0.0).
+1. Download **`Speccy-v1.0.1-windows-x64.zip`** from the [v1.0.1 Release page](https://github.com/asteng88/Speccy/releases/tag/v1.0.1).
 2. Extract the zip anywhere and launch **`Speccy.exe`**.
 3. Open **Vault -> Vault Folders & Settings...** to point Speccy to your own `.tzx` (48K/128K) and `.nex` (Next) game folders.
 
@@ -94,7 +94,7 @@ cargo build --release
 ## Project Layout
 
 ```text
-|-- VERSION                  # Single source of truth for app version (1.0.0)
+|-- VERSION                  # Single source of truth for app version (1.0.1)
 |-- Cargo.toml               # Rust crate manifest
 |-- build.rs                 # Compiles jnext C++ FFI bridge & embeds Windows .ico
 |-- src/

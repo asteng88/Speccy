@@ -14,7 +14,7 @@ A clear and concise description of what happened.
 - **Loader mode**: Instaload / Original Tape Speed (1x)
 
 ## Steps to reproduce
-1. Launch Speccy v1.0.0
+1. Launch Speccy v1.0.1
 2. ...
 
 ## Expected behavior
@@ -22,4 +22,4 @@ What you expected to happen.
 
 ## Environment
 - **OS**: Windows 10 / 11 (x64)
-- **Speccy Version**: v1.0.0
+- **Speccy Version**: v1.0.1

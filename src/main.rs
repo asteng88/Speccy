@@ -6054,14 +6054,14 @@ impl SpeccyApp {
                 painter.text(
                     pos2(card_r.min.x + 22.0, card_r.max.y - 14.0),
                     Align2::LEFT_CENTER,
-                    format!("v{} · station88retro.com", app_version()),
+                    format!("Speccy v{} · station88retro.com", app_version()),
                     FontId::proportional(12.5),
                     Color32::from_rgba_unmultiplied(200, 235, 255, (alpha * 230.0) as u8),
                 );
                 painter.text(
                     pos2(card_r.max.x - 22.0, card_r.max.y - 14.0),
                     Align2::RIGHT_CENTER,
-                    "Click or press any key to enter Vault",
+                    "Click or press any key to continue",
                     FontId::proportional(11.5),
                     Color32::from_rgba_unmultiplied(
                         p.fg_muted.r(),
