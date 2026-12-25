@@ -1180,7 +1180,7 @@ dependencies = [
 [[package]]
 name = "modernrust"
 version = "0.1.0"
-source = "git+https://github.com/asteng88/ModernRust.git?branch=main#3a7c8511378a783552822347d0b83678a06c0747"
+source = "git+https://github.com/asteng88/ModernRust.git?branch=main#2278d00c66b29993aa899513a3fdff154d2b8fce"
 dependencies = [
  "egui",
  "resvg",
