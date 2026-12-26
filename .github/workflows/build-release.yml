@@ -1,0 +1,328 @@
+name: Build & Release Speccy
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable Zip
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read application version
+        id: version
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim().TrimStart('v', 'V')
+          echo "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building Speccy v$ver for Windows x64"
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\Speccy, release-artifacts | Out-Null
+          Copy-Item "target\release\ultimate-zx-collection.exe" "dist\Speccy\Speccy.exe" -Force
+          foreach ($dir in @("assets", "code_sheets", "key_bindings", "roms")) {
+            if (Test-Path $dir) { Copy-Item $dir "dist\Speccy\$dir" -Recurse -Force }
+          }
+          Copy-Item "LICENSE", "README.md" "dist\Speccy\" -Force
+          $ver = "${{ steps.version.outputs.version }}"
+          Compress-Archive -Path "dist\Speccy\*" -DestinationPath "release-artifacts\Speccy-$ver-windows-x64-portable.zip" -Force
+
+      - name: Compile Inno Setup installer (.exe)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = "${{ steps.version.outputs.version }}"
+          & $iscc "/DAppVersion=$ver" "packaging\windows\speccy.iss"
+          Get-ChildItem release-artifacts
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: speccy-windows-x64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS DMG (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read application version
+        id: version
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION | sed 's/^[vV]//')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Building Speccy v$VER for macOS (${{ matrix.arch }})"
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Assemble Speccy.app and DMG installer
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          APP="dist/Speccy.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" release-artifacts
+          cp target/release/ultimate-zx-collection "$APP/Contents/MacOS/Speccy"
+          chmod +x "$APP/Contents/MacOS/Speccy"
+          for dir in assets code_sheets key_bindings roms; do
+            if [[ -d "$dir" ]]; then cp -R "$dir" "$APP/Contents/Resources/$dir"; fi
+          done
+          # Generate .icns from assets/icons/speccy_icon.png
+          ICONSET="$(mktemp -d)/Speccy.iconset"
+          mkdir -p "$ICONSET"
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz assets/icons/speccy_icon.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sips -z $((sz*2)) $((sz*2)) assets/icons/speccy_icon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null || true
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/speccy.icns"
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>Speccy</string>
+            <key>CFBundleIdentifier</key><string>com.station88retro.speccy</string>
+            <key>CFBundleName</key><string>Speccy</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundleIconFile</key><string>speccy.icns</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP" || true
+          STAGE="$(mktemp -d)"
+          cp -R "$APP" "$STAGE/Speccy.app"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Speccy ${VER}" -srcfolder "$STAGE" -ov -format UDZO \
+            "release-artifacts/Speccy-${VER}-macos-${ARCH}.dmg"
+          ls -lh release-artifacts
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: speccy-macos-${{ matrix.arch }}
+          path: release-artifacts/*.dmg
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux AppImage, DEB & RPM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libasound2-dev libgtk-3-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgl1-mesa-dev \
+            rpm desktop-file-utils curl
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Read application version
+        id: version
+        run: |
+          VER="$(tr -d ' \r\n' < VERSION | sed 's/^[vV]//')"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Building Speccy v$VER for Linux x86_64"
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Build AppImage, DEB, and RPM packages
+        run: |
+          set -euo pipefail
+          VER="${{ steps.version.outputs.version }}"
+          mkdir -p dist/speccy release-artifacts
+          cp target/release/ultimate-zx-collection dist/speccy/speccy
+          chmod 0755 dist/speccy/speccy
+          for dir in assets code_sheets key_bindings roms; do
+            if [[ -d "$dir" ]]; then cp -a "$dir" "dist/speccy/$dir"; fi
+          done
+
+          cat > dist/speccy.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Speccy
+          Comment=ZX Spectrum 48K, 128K & Next Desktop Emulator and Game Vault
+          Exec=speccy
+          Icon=speccy
+          Terminal=false
+          Categories=Game;Emulator;
+          EOF
+
+          # 1. AppImage
+          curl -fSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          APPDIR="$(mktemp -d)/Speccy.AppDir"
+          mkdir -p "$APPDIR/usr/lib/speccy" "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
+                   "$APPDIR/usr/share/icons/hicolor/256x256/apps" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+          cp -a dist/speccy/. "$APPDIR/usr/lib/speccy/"
+          ln -s ../lib/speccy/speccy "$APPDIR/usr/bin/speccy"
+          cp dist/speccy.desktop "$APPDIR/speccy.desktop"
+          cp dist/speccy.desktop "$APPDIR/usr/share/applications/speccy.desktop"
+          cp assets/icons/speccy_icon.png "$APPDIR/speccy.png"
+          cp assets/icons/speccy_icon.png "$APPDIR/.DirIcon"
+          cp assets/icons/speccy_icon.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/speccy.png"
+          cp assets/icons/speccy_icon.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/speccy.svg"
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          cd "$HERE/usr/lib/speccy"
+          exec "$HERE/usr/lib/speccy/speccy" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 /tmp/appimagetool "$APPDIR" "release-artifacts/Speccy-${VER}-linux-x86_64.AppImage"
+
+          # 2. DEB
+          DEB_ROOT="$(mktemp -d)/speccy_${VER}_amd64"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/opt/speccy" "$DEB_ROOT/usr/bin" \
+                   "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/doc/speccy" \
+                   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps"
+          cp -a dist/speccy/. "$DEB_ROOT/opt/speccy/"
+          cat > "$DEB_ROOT/usr/bin/speccy" <<'EOF'
+          #!/usr/bin/env bash
+          cd /opt/speccy
+          exec /opt/speccy/speccy "$@"
+          EOF
+          chmod 0755 "$DEB_ROOT/usr/bin/speccy"
+          cp dist/speccy.desktop "$DEB_ROOT/usr/share/applications/speccy.desktop"
+          cp assets/icons/speccy_icon.png "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/speccy.png"
+          cp assets/icons/speccy_icon.svg "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/speccy.svg"
+          cp LICENSE "$DEB_ROOT/usr/share/doc/speccy/copyright"
+          cat > "$DEB_ROOT/DEBIAN/control" <<EOF
+          Package: speccy
+          Version: ${VER}
+          Section: games
+          Priority: optional
+          Architecture: amd64
+          Depends: libasound2t64 | libasound2, libgtk-3-0t64 | libgtk-3-0, libgl1, libxkbcommon0, hicolor-icon-theme
+          Maintainer: asteng88 <asteng88@msn.com>
+          Homepage: https://github.com/asteng88/Speccy
+          Description: ZX Spectrum 48K, 128K & Next desktop emulator and game vault
+          EOF
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "release-artifacts/speccy_${VER}_amd64.deb"
+
+          # 3. RPM
+          TOPDIR="$(mktemp -d)/rpmbuild"
+          mkdir -p "$TOPDIR"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat > "$TOPDIR/SPECS/speccy.spec" <<EOF
+          %global debug_package %{nil}
+          %global _build_id_links none
+          %global __brp_strip %{nil}
+          AutoReqProv: no
+          Name: speccy
+          Version: ${VER}
+          Release: 1
+          Summary: ZX Spectrum 48K, 128K & Next desktop emulator and game vault
+          License: GPL-3.0-only
+          URL: https://github.com/asteng88/Speccy
+          %description
+          ZX Spectrum 48K, 128K & ZX Spectrum Next desktop emulator and game vault by Station 88 Retro.
+          %install
+          install -d -m 0755 %{buildroot}/opt/speccy %{buildroot}%{_bindir}
+          cp -a "${PWD}/dist/speccy/." %{buildroot}/opt/speccy/
+          printf '#!/usr/bin/env bash\ncd /opt/speccy\nexec /opt/speccy/speccy "$@"\n' > %{buildroot}%{_bindir}/speccy
+          chmod 0755 %{buildroot}%{_bindir}/speccy
+          install -D -m 0644 "${PWD}/dist/speccy.desktop" %{buildroot}%{_datadir}/applications/speccy.desktop
+          install -D -m 0644 "${PWD}/assets/icons/speccy_icon.png" %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/speccy.png
+          install -D -m 0644 "${PWD}/assets/icons/speccy_icon.svg" %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/speccy.svg
+          install -D -m 0644 "${PWD}/LICENSE" %{buildroot}%{_datadir}/licenses/%{name}/LICENSE
+          %files
+          /opt/speccy
+          %{_bindir}/speccy
+          %{_datadir}/applications/speccy.desktop
+          %{_datadir}/icons/hicolor/256x256/apps/speccy.png
+          %{_datadir}/icons/hicolor/scalable/apps/speccy.svg
+          %{_datadir}/licenses/%{name}/LICENSE
+          EOF
+          rpmbuild -bb --define "_topdir ${TOPDIR}" --target x86_64 "$TOPDIR/SPECS/speccy.spec"
+          cp "$(find "$TOPDIR/RPMS" -name '*.rpm' | head -n1)" "release-artifacts/speccy-${VER}-1.x86_64.rpm"
+          ls -lh release-artifacts
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: speccy-linux-x86_64
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist-release
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*
