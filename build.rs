@@ -81,13 +81,14 @@ fn should_exclude_cpp(path: &Path, is_windows: bool) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    // Skip files with external libpng / SDL3 dependencies (we provide minimal stubs in next_bridge.cpp)
+    // Skip files with external libpng / SDL3 / OpenSSL dependencies (we provide minimal stubs in next_bridge.cpp)
     if matches!(
         name.as_str(),
         "screenshot.cpp"
             | "gamepad_host.cpp"
             | "joystick_dispatcher.cpp"
             | "mouse_dispatcher.cpp"
+            | "nextpi_provisioner.cpp"
     ) {
         return true;
     }
