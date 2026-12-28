@@ -682,6 +682,7 @@ mod tests {
             size_bytes: 0,
             embedded_idx: None,
             is_next: false,
+            version: None,
         };
         let jsw = store
             .lookup(&ed, "Jet Set Willy", Some(2589))
@@ -722,6 +723,7 @@ mod tests {
             size_bytes: 0,
             embedded_idx: None,
             is_next: false,
+            version: None,
         };
         let elite = store
             .lookup(&elite_ed, "Elite", Some(1601))
@@ -770,6 +772,7 @@ mod tests {
             size_bytes: raw.len() as u64,
             embedded_idx: None,
             is_next: false,
+            version: None,
         };
         let entry = store
             .lookup(&ed, "Jet Set Willy", Some(2589))

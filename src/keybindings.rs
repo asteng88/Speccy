@@ -740,6 +740,7 @@ mod tests {
             size_bytes: 0,
             embedded_idx: None,
             is_next: false,
+            version: None,
         };
         assert!(empty.lookup(&ed, "Manic Miner").is_none());
 

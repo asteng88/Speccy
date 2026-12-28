@@ -3,15 +3,20 @@
 mod audio;
 mod ay;
 mod codesheets;
+mod deps;
+mod formats;
 mod games;
 mod keybindings;
 mod media;
 mod next;
+mod next_dev;
 mod rom;
 mod settings;
+mod snapshot;
 mod spectrum;
 mod tzx;
 mod vault;
+mod zxinfo;
 
 use crate::audio::BeeperAudio;
 use crate::codesheets::{
@@ -19,6 +24,7 @@ use crate::codesheets::{
     lenslok_sample_xs, resolve_default_code_sheets_dir, BypassApplyResult, CodeSheetEntry,
     CodeSheetsStore, LenslokParams, LENSLOK_PRESETS,
 };
+use crate::deps::{DepStatus, DependencyManager};
 use crate::games::{GameInfo, GAMES};
 use crate::keybindings::{
     dir_has_key_bindings, resolve_default_key_bindings_dir, DerivedArrowMap, GameKeyBindings,
@@ -29,21 +35,26 @@ use crate::media::{
     scan_tzx_loading_and_gameplay, BackgroundMediaScanner, MediaStore,
 };
 use crate::next::{extract_nex_loading_screen_rgba, NextVm};
-use crate::settings::{HouseSortMode, MachineFilter, UserSettings};
+use crate::next_dev::{NextAssembler, NextDevConfig, NextDevEvent, NextDevLoop, NextDevStatus};
+use crate::settings::{HouseSortMode, MachineFilter, TrackedVersion, UserSettings};
+use crate::snapshot::MediaFormat;
 use crate::spectrum::{
     LoadSpeedMode, MachineModel, Spectrum48k, SpectrumSnapshot, BORDER_PX, FULL_H, FULL_W,
-    SCREEN_H, SCREEN_W,
+    HIRES_BORDER_X, HIRES_FULL_W, HIRES_SCREEN_W, SCREEN_H, SCREEN_W,
 };
 use crate::vault::{
-    TapeEdition, VaultCatalog, VaultGame, DEFAULT_NEXT_ROOT, DEFAULT_VAULT_ROOT,
+    effective_vault_roots, normalize_title_key, resolve_default_library_dir,
+    sync_sources_to_library, LibrarySyncStats, TapeEdition, VaultCatalog, VaultGame,
+    DEFAULT_NEXT_ROOT, DEFAULT_VAULT_ROOT,
 };
+use crate::zxinfo::{DownloadResult, DownloadStatus, ZxInfoFeedState};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Id, Key, Margin,
     Order, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions,
 };
 use modernrust::{
-    anim, chip, edge_collapse_tab, fluent_switch, icons, menu_button, modern_button, progress_bar,
-    section_card, segmented_pill, side_panel_header, ButtonVariant, Icon, MenuEntry, Role,
+    anim, edge_collapse_tab, icons, menu_button, progress_bar, section_card, segmented_pill,
+    set_icon_style, side_panel_header, ButtonVariant, Icon, IconStyle, MenuEntry, Role,
     ThemePalette, ThemePreset, ToastStack,
 };
 use serde::Serialize;
@@ -97,6 +108,7 @@ fn load_viewport_icon() -> Option<Arc<egui::IconData>> {
 enum BrowseMode {
     SoftwareHouse,
     Alphabetical,
+    NewThisWeek,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +122,7 @@ enum PreviewMode {
 enum AppMode {
     Library,
     Playing { game_idx: usize, edition_idx: usize },
+    PlayingNextDev,
 }
 
 #[derive(Serialize)]
@@ -127,6 +140,7 @@ struct SelfTestReport {
 
 struct CliArgs {
     screenshot: Option<String>,
+    initial_tab: Option<String>,
     self_test: Option<String>,
     verify_vault: bool,
     scan_media: Option<usize>,
@@ -136,6 +150,7 @@ struct CliArgs {
 fn parse_args() -> CliArgs {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot = None;
+    let mut initial_tab = None;
     let mut self_test = None;
     let mut verify_vault = false;
     let mut scan_media = None;
@@ -145,6 +160,10 @@ fn parse_args() -> CliArgs {
         match args[i].as_str() {
             "--screenshot" if i + 1 < args.len() => {
                 screenshot = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--tab" if i + 1 < args.len() => {
+                initial_tab = Some(args[i + 1].clone());
                 i += 2;
             }
             "--self-test" if i + 1 < args.len() => {
@@ -181,6 +200,7 @@ fn parse_args() -> CliArgs {
     }
     CliArgs {
         screenshot,
+        initial_tab,
         self_test,
         verify_vault,
         scan_media,
@@ -214,6 +234,68 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Opens an external HTTP/HTTPS URL reliably in the user's default system browser
+/// across Windows, macOS, and Linux (independent of eframe's optional webbrowser hook).
+fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return Err(format!("Refused non-HTTP URL: {trimmed}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to launch browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to launch browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("Failed to launch browser: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Opens a native OS folder chooser dialog starting at `current` (if it exists).
+fn pick_folder_dialog(title: &str, current: &str) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new().set_title(title);
+    let cur = Path::new(current.trim());
+    if cur.is_dir() {
+        dlg = dlg.set_directory(cur);
+    } else if let Some(parent) = cur.parent() {
+        if parent.is_dir() {
+            dlg = dlg.set_directory(parent);
+        }
+    }
+    dlg.pick_folder().map(|p| p.to_string_lossy().to_string())
+}
+
+/// Opens a native OS file chooser dialog starting at `base_dir` (if it exists).
+fn pick_file_dialog(title: &str, base_dir: &str, filter_name: &str, exts: &[&str]) -> Option<String> {
+    let mut dlg = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter(filter_name, exts);
+    let dir = Path::new(base_dir.trim());
+    if dir.is_dir() {
+        dlg = dlg.set_directory(dir);
+    }
+    dlg.pick_file().map(|p| p.to_string_lossy().to_string())
+}
+
 fn house_accent(name: &str) -> Color32 {
     let mut h: u32 = 2166136261;
     for b in name.bytes() {
@@ -236,11 +318,13 @@ fn house_accent(name: &str) -> Color32 {
 
 fn run_scan_media_cli(limit: usize, force_rescan: bool) {
     let settings = UserSettings::load();
-    let cat = VaultCatalog::load_or_scan_for(
+    let (eff_tzx, eff_next) = effective_vault_roots(
+        settings.copy_to_library,
         &settings.tzx_vault_path,
         &settings.next_vault_path,
-        force_rescan,
+        &settings.library_path,
     );
+    let cat = VaultCatalog::load_or_scan_for(&eff_tzx, &eff_next, force_rescan);
     let mut store = MediaStore::load();
     println!(
         "Media store: {} (existing entries: {})",
@@ -314,11 +398,13 @@ fn run_scan_media_cli(limit: usize, force_rescan: bool) {
 fn run_verify_vault(force_rescan: bool) {
     let t0 = Instant::now();
     let settings = UserSettings::load();
-    let cat = VaultCatalog::load_or_scan_for(
+    let (eff_tzx, eff_next) = effective_vault_roots(
+        settings.copy_to_library,
         &settings.tzx_vault_path,
         &settings.next_vault_path,
-        force_rescan,
+        &settings.library_path,
     );
+    let cat = VaultCatalog::load_or_scan_for(&eff_tzx, &eff_next, force_rescan);
     let mut store = MediaStore::load();
     let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let multi_ed_count = cat.games.iter().filter(|g| g.editions.len() > 1).count();
@@ -444,11 +530,13 @@ fn run_verify_vault(force_rescan: bool) {
 fn run_self_test(output_path: &str, force_rescan: bool) -> Result<(), String> {
     let t_start = Instant::now();
     let settings = UserSettings::load();
-    let cat = VaultCatalog::load_or_scan_for(
+    let (eff_tzx, eff_next) = effective_vault_roots(
+        settings.copy_to_library,
         &settings.tzx_vault_path,
         &settings.next_vault_path,
-        force_rescan,
+        &settings.library_path,
     );
+    let cat = VaultCatalog::load_or_scan_for(&eff_tzx, &eff_next, force_rescan);
     let mut store = MediaStore::load();
     let cache_open_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     let multi_ed_count = cat.games.iter().filter(|g| g.editions.len() > 1).count();
@@ -1052,20 +1140,26 @@ fn paint_thumb_box(
     );
 }
 
-/// Full-width (or exact-width) ModernRust Fluent button so stacked action buttons share identical size.
-fn sized_modern_button(
+/// Semantic Fluent button using `resp.id` for per-instance hover animation (avoids egui 0.37
+/// `scope_id()` collisions when multiple cards/rows share identical button labels).
+fn modern_button(
     ui: &mut egui::Ui,
     palette: &ThemePalette,
     label: &str,
     role: Role,
     variant: ButtonVariant,
     icon: Option<Icon>,
-    width: f32,
 ) -> egui::Response {
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let text_w = label.chars().count() as f32 * 7.2;
+    let w = (text_w + icon_w + 24.0).max(68.0);
     let h = 30.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(68.0), h), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
 
-    let id = ui.scope_id().with(("mr_btn_sized", label, role));
+    let id = resp.id.with(("mr_btn", role));
     let hov_t = anim::animate_hover(ui.ctx(), id, resp.hovered());
     let radius = if variant == ButtonVariant::Pill {
         CornerRadius::same(15)
@@ -1106,7 +1200,159 @@ fn sized_modern_button(
 
     let content_x = if let Some(ic) = icon {
         let ir = Rect::from_center_size(pos2(rect.min.x + 17.0, rect.center().y), vec2(14.0, 14.0));
-        icons::draw(ui.painter(), ir, ic, fg, fg);
+        let ic_acc = match variant {
+            ButtonVariant::Outline | ButtonVariant::Ghost => palette.role_color(role),
+            ButtonVariant::Filled | ButtonVariant::Pill => fg,
+        };
+        icons::draw(ui.painter(), ir, ic, fg, ic_acc);
+        rect.min.x + 30.0
+    } else {
+        rect.center().x
+    };
+
+    let align = if icon.is_some() {
+        Align2::LEFT_CENTER
+    } else {
+        Align2::CENTER_CENTER
+    };
+    ui.painter()
+        .text(pos2(content_x, rect.center().y), align, label, FontId::proportional(12.5), fg);
+    resp
+}
+
+/// Smooth animated Windows 11 Fluent toggle switch keyed on per-instance `r.id`.
+fn fluent_switch(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    on: &mut bool,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        let (track, r) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
+        if ui.is_rect_visible(track) {
+            let t = anim::animate_bool(ui.ctx(), r.id.with("mr_sw"), *on, 0.14);
+            let bg = modernrust::theme::blend(palette.surface_alt, palette.primary, t);
+            let stroke = modernrust::theme::blend(palette.border_strong, palette.primary, t);
+            ui.painter().rect_filled(track, CornerRadius::same(10), bg);
+            ui.painter()
+                .rect_stroke(track, CornerRadius::same(10), Stroke::new(1.0, stroke), StrokeKind::Inside);
+
+            let knob_x = track.min.x + 10.0 + t * (track.width() - 20.0);
+            let knob_r = if r.hovered() { 7.0 } else { 6.2 };
+            let knob_col = modernrust::theme::blend(
+                palette.fg_muted,
+                palette.role_text(Role::Primary),
+                t,
+            );
+            ui.painter()
+                .circle_filled(pos2(knob_x, track.center().y), knob_r, knob_col);
+        }
+
+        ui.add_space(4.0);
+        let lbl_r = ui.add(
+            egui::Label::new(RichText::new(label).size(12.5).color(palette.fg))
+                .sense(Sense::click()),
+        );
+        if r.clicked() || lbl_r.clicked() {
+            *on = !*on;
+        }
+        r
+    })
+    .inner
+}
+
+/// Clickable Fluent pill chip keyed on per-instance `resp.id`.
+fn chip(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let w = (label.chars().count() as f32 * 6.8 + 18.0).max(46.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let hov_t = anim::animate_hover(ui.ctx(), resp.id.with("mr_chip"), resp.hovered());
+    let bg = if selected {
+        palette.role_subtle_bg(Role::Primary)
+    } else {
+        modernrust::theme::blend(palette.surface_alt, palette.surface_hover, hov_t)
+    };
+    let border = if selected {
+        palette.primary
+    } else {
+        modernrust::theme::blend(palette.border, palette.primary, hov_t * 0.5)
+    };
+    let fg = if selected { palette.primary } else { palette.fg };
+
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(11.5), fg);
+    resp
+}
+
+/// Full-width (or exact-width) ModernRust Fluent button so stacked action buttons share identical size.
+fn sized_modern_button(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    role: Role,
+    variant: ButtonVariant,
+    icon: Option<Icon>,
+    width: f32,
+) -> egui::Response {
+    let h = 30.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(68.0), h), Sense::click());
+
+    let id = resp.id.with(("mr_btn_sized", role));
+    let hov_t = anim::animate_hover(ui.ctx(), id, resp.hovered());
+    let radius = if variant == ButtonVariant::Pill {
+        CornerRadius::same(15)
+    } else {
+        CornerRadius::same(palette.radius_sm)
+    };
+
+    let (fill, stroke_col, fg) = match variant {
+        ButtonVariant::Filled | ButtonVariant::Pill => {
+            let base = palette.role_color(role);
+            let bg = if resp.is_pointer_button_down_on() {
+                palette.role_active(role)
+            } else {
+                modernrust::theme::blend(base, palette.role_hover(role), hov_t)
+            };
+            (bg, Color32::TRANSPARENT, palette.role_text(role))
+        }
+        ButtonVariant::Outline => {
+            let accent = palette.role_color(role);
+            let bg = modernrust::theme::blend(palette.surface, palette.role_subtle_bg(role), hov_t);
+            (
+                bg,
+                modernrust::theme::blend(palette.border_strong, accent, hov_t),
+                modernrust::theme::blend(palette.fg, accent, hov_t * 0.6),
+            )
+        }
+        ButtonVariant::Ghost => {
+            let bg = modernrust::theme::blend(Color32::TRANSPARENT, palette.surface_hover, hov_t);
+            (bg, Color32::TRANSPARENT, palette.fg)
+        }
+    };
+
+    ui.painter().rect_filled(rect, radius, fill);
+    if stroke_col != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_stroke(rect, radius, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    }
+
+    let content_x = if let Some(ic) = icon {
+        let ir = Rect::from_center_size(pos2(rect.min.x + 17.0, rect.center().y), vec2(14.0, 14.0));
+        let ic_acc = match variant {
+            ButtonVariant::Outline | ButtonVariant::Ghost => palette.role_color(role),
+            ButtonVariant::Filled | ButtonVariant::Pill => fg,
+        };
+        icons::draw(ui.painter(), ir, ic, fg, ic_acc);
         rect.min.x + 32.0
     } else {
         rect.center().x
@@ -1189,7 +1435,7 @@ fn compact_segmented_pill(
     changed
 }
 
-/// Fast O(1) resolution of an edition's target machine (`48K`, `128K`, or `Next`) using `.nex` flag,
+/// Fast O(1) resolution of an edition's target machine (`48K`, `128K`, `TC2048`, or `Next`) using `.nex` flag,
 /// user overrides, MediaStore scan data, or filename fallback (never reads disk!).
 fn edition_machine_model(
     ed: &TapeEdition,
@@ -1207,12 +1453,28 @@ fn edition_machine_model(
         return match entry.machine_model.as_str() {
             "Next" => MachineModel::SpectrumNext,
             "128K" => MachineModel::Spectrum128k,
+            "TC2048" => MachineModel::TimexTc2048,
             _ => MachineModel::Spectrum48k,
         };
     }
     let fl = ed.file_name.to_ascii_lowercase();
     let rl = ed.rel_path.to_ascii_lowercase();
-    if fl.contains("128k") || fl.contains("128)") || fl.contains("+2") || fl.contains("+3") || rl.contains("128k") {
+    if fl.contains("tc2048")
+        || fl.contains("tc-2048")
+        || fl.contains("ts2068")
+        || fl.contains("timex")
+        || fl.contains("zezito")
+        || rl.contains("tc2048")
+    {
+        MachineModel::TimexTc2048
+    } else if fl.contains("128k")
+        || fl.contains("128)")
+        || fl.contains("+2")
+        || fl.contains("+3")
+        || fl.ends_with(".dsk")
+        || rl.contains("128k")
+        || rl.contains("+3 disks")
+    {
         MachineModel::Spectrum128k
     } else {
         MachineModel::Spectrum48k
@@ -1234,32 +1496,71 @@ fn edition_matches_filter(
         MachineFilter::Only128k => {
             edition_machine_model(ed, store, preferred_models) == MachineModel::Spectrum128k
         }
+        MachineFilter::OnlyTc2048 => {
+            edition_machine_model(ed, store, preferred_models) == MachineModel::TimexTc2048
+        }
         MachineFilter::OnlyNext => ed.is_next,
     }
 }
 
 struct AsyncVaultScan {
     found_count: Arc<AtomicUsize>,
-    rx: mpsc::Receiver<VaultCatalog>,
+    copied_count: Arc<AtomicUsize>,
+    copy_mode: bool,
+    rx: mpsc::Receiver<(VaultCatalog, Option<LibrarySyncStats>, Option<String>)>,
     started_at: Instant,
     is_first_run: bool,
 }
 
 fn spawn_async_vault_scan(
-    tzx_root: String,
-    next_root: String,
+    tzx_src: String,
+    next_src: String,
+    copy_to_library: bool,
+    library_path: String,
     is_first_run: bool,
 ) -> AsyncVaultScan {
     let found_count = Arc::new(AtomicUsize::new(0));
-    let counter = found_count.clone();
+    let copied_count = Arc::new(AtomicUsize::new(0));
+    let f_counter = found_count.clone();
+    let c_counter = copied_count.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let cat =
-            VaultCatalog::scan_and_save_with_progress_for(&tzx_root, &next_root, Some(&counter));
-        let _ = tx.send(cat);
+        let mut sync_stats = None;
+        let mut sync_err = None;
+        if copy_to_library {
+            let lib_dir = if library_path.trim().is_empty() {
+                resolve_default_library_dir()
+            } else {
+                std::path::PathBuf::from(library_path.trim())
+            };
+            let next_opt = if next_src.trim().is_empty() {
+                None
+            } else {
+                Some(Path::new(next_src.trim()))
+            };
+            match sync_sources_to_library(
+                Path::new(tzx_src.trim()),
+                next_opt,
+                &lib_dir,
+                Some(&c_counter),
+            ) {
+                Ok(st) => sync_stats = Some(st),
+                Err(e) => sync_err = Some(e),
+            }
+        }
+        let (eff_tzx, eff_next) =
+            effective_vault_roots(copy_to_library, &tzx_src, &next_src, &library_path);
+        let cat = VaultCatalog::scan_and_save_with_progress_for(
+            &eff_tzx,
+            &eff_next,
+            Some(&f_counter),
+        );
+        let _ = tx.send((cat, sync_stats, sync_err));
     });
     AsyncVaultScan {
         found_count,
+        copied_count,
+        copy_mode: copy_to_library,
         rx,
         started_at: Instant::now(),
         is_first_run,
@@ -1269,6 +1570,9 @@ fn spawn_async_vault_scan(
 struct SpeccyApp {
     cli: CliArgs,
     preset: ThemePreset,
+    icon_style: IconStyle,
+    settings_tab: usize,
+    deps_mgr: DependencyManager,
     catalog: VaultCatalog,
     scanner: BackgroundMediaScanner,
     key_bindings: KeyBindingsStore,
@@ -1313,11 +1617,15 @@ struct SpeccyApp {
     lenslok_tex: Option<TextureHandle>,
     edit_tzx_vault_path: String,
     edit_next_vault_path: String,
+    edit_copy_to_library: bool,
+    edit_library_path: String,
     edit_key_bindings_path: String,
     edit_code_sheets_path: String,
 
     tzx_vault_path: String,
     next_vault_path: String,
+    copy_to_library: bool,
+    library_path: String,
     key_bindings_path: String,
     code_sheets_path: String,
     auto_bypass_protection: bool,
@@ -1327,6 +1635,13 @@ struct SpeccyApp {
     tape_sound: bool,
     user_audio_muted: bool,
     preferred_models: HashMap<String, MachineModel>,
+    tracked_versions: HashMap<String, TrackedVersion>,
+    zxinfo_feed: ZxInfoFeedState,
+    zxinfo_auto_fetched: bool,
+    next_dev_cfg: NextDevConfig,
+    next_dev_loop: NextDevLoop,
+    next_dev_modal: bool,
+    next_dev_active_path: Option<std::path::PathBuf>,
     last_saved_settings: UserSettings,
     paused: bool,
     fullscreen_game: bool,
@@ -1351,6 +1666,14 @@ impl SpeccyApp {
         let saved = UserSettings::load();
         let tzx_root = saved.tzx_vault_path.clone();
         let next_root = saved.next_vault_path.clone();
+        let copy_to_library = saved.copy_to_library;
+        let library_root = if saved.library_path.trim().is_empty() {
+            resolve_default_library_dir().to_string_lossy().to_string()
+        } else {
+            saved.library_path.clone()
+        };
+        let (eff_tzx_root, eff_next_root) =
+            effective_vault_roots(copy_to_library, &tzx_root, &next_root, &library_root);
         let kb_root = if saved.key_bindings_path.trim().is_empty() {
             resolve_default_key_bindings_dir()
                 .to_string_lossy()
@@ -1371,7 +1694,7 @@ impl SpeccyApp {
         // Fast instant load if vault_cache.json exists & matches configured folders; otherwise index asynchronously!
         let (catalog, async_vault_scan) = if is_screenshot {
             (
-                VaultCatalog::load_or_scan_for(&tzx_root, &next_root, cli.rescan),
+                VaultCatalog::load_or_scan_for(&eff_tzx_root, &eff_next_root, cli.rescan),
                 None,
             )
         } else if cli.rescan {
@@ -1380,10 +1703,14 @@ impl SpeccyApp {
                 Some(spawn_async_vault_scan(
                     tzx_root.clone(),
                     next_root.clone(),
+                    copy_to_library,
+                    library_root.clone(),
                     false,
                 )),
             )
-        } else if let Some(cached) = VaultCatalog::try_load_cached_for(&tzx_root, &next_root) {
+        } else if let Some(cached) =
+            VaultCatalog::try_load_cached_for(&eff_tzx_root, &eff_next_root)
+        {
             (cached, None)
         } else {
             (
@@ -1391,6 +1718,8 @@ impl SpeccyApp {
                 Some(spawn_async_vault_scan(
                     tzx_root.clone(),
                     next_root.clone(),
+                    copy_to_library,
+                    library_root.clone(),
                     true,
                 )),
             )
@@ -1406,22 +1735,24 @@ impl SpeccyApp {
 
         // Respect explicit MODERNRUST_THEME env var if set; otherwise restore persisted user theme!
         let preset = match std::env::var("MODERNRUST_THEME") {
-            Ok(v) if !v.trim().is_empty() => match v.to_ascii_lowercase().as_str() {
-                "fluent_light" | "light" => ThemePreset::FluentLight,
-                "fluent_dark" | "dark" => ThemePreset::FluentDark,
-                "dracula" => ThemePreset::Dracula,
-                "cyborg" => ThemePreset::Cyborg,
-                "darkly" => ThemePreset::Darkly,
-                "cosmo" => ThemePreset::Cosmo,
-                "minty" => ThemePreset::Minty,
-                "obsidian" | "obsidian_paper" => ThemePreset::ObsidianPaper,
-                _ => saved.theme_preset(),
-            },
+            Ok(v) if !v.trim().is_empty() => {
+                ThemePreset::from_name(&v).unwrap_or_else(|| saved.theme_preset())
+            }
             _ => saved.theme_preset(),
         };
+        let icon_style = saved.icon_style_enum();
+        set_icon_style(icon_style);
 
-        let browse_mode = if saved.browse_mode.eq_ignore_ascii_case("az") {
+        let browse_mode = if cli
+            .initial_tab
+            .as_deref()
+            .map_or(false, |t| t.eq_ignore_ascii_case("new-week") || t.eq_ignore_ascii_case("new_this_week"))
+        {
+            BrowseMode::NewThisWeek
+        } else if saved.browse_mode.eq_ignore_ascii_case("az") {
             BrowseMode::Alphabetical
+        } else if saved.browse_mode.eq_ignore_ascii_case("new_this_week") {
+            BrowseMode::NewThisWeek
         } else {
             BrowseMode::SoftwareHouse
         };
@@ -1439,9 +1770,22 @@ impl SpeccyApp {
         let mut vm = Spectrum48k::new();
         vm.tape_sound_enabled = saved.tape_sound;
 
+        let mut zxinfo_feed = ZxInfoFeedState::new();
+        if is_screenshot
+            && browse_mode == BrowseMode::NewThisWeek
+            && zxinfo_feed.cache.is_stale()
+        {
+            if let Ok(fresh) = crate::zxinfo::fetch_zxinfo_latest() {
+                fresh.save_to_disk();
+                zxinfo_feed.cache = fresh;
+            }
+        }
         let mut app = Self {
             cli,
             preset,
+            icon_style,
+            settings_tab: 0,
+            deps_mgr: DependencyManager::new(),
             catalog,
             scanner,
             key_bindings,
@@ -1483,10 +1827,14 @@ impl SpeccyApp {
             lenslok_tex: None,
             edit_tzx_vault_path: tzx_root.clone(),
             edit_next_vault_path: next_root.clone(),
+            edit_copy_to_library: copy_to_library,
+            edit_library_path: library_root.clone(),
             edit_key_bindings_path: kb_root.clone(),
             edit_code_sheets_path: cs_root.clone(),
             tzx_vault_path: tzx_root,
             next_vault_path: next_root,
+            copy_to_library,
+            library_path: library_root,
             key_bindings_path: kb_root,
             code_sheets_path: cs_root,
             auto_bypass_protection: saved.auto_bypass_protection,
@@ -1496,6 +1844,13 @@ impl SpeccyApp {
             tape_sound: saved.tape_sound,
             user_audio_muted: saved.audio_muted,
             preferred_models: saved.preferred_models.clone(),
+            tracked_versions: saved.tracked_versions.clone(),
+            zxinfo_feed,
+            zxinfo_auto_fetched: false,
+            next_dev_cfg: saved.next_dev.clone(),
+            next_dev_loop: NextDevLoop::new(),
+            next_dev_modal: false,
+            next_dev_active_path: None,
             last_saved_settings: saved,
             paused: false,
             fullscreen_game: false,
@@ -1524,6 +1879,7 @@ impl SpeccyApp {
         UserSettings {
             version: 1,
             theme: UserSettings::theme_key(self.preset).to_string(),
+            icon_style: self.icon_style.id().to_string(),
             load_speed: self.load_speed,
             tape_sound: self.tape_sound,
             audio_muted: self.user_audio_muted,
@@ -1532,6 +1888,7 @@ impl SpeccyApp {
             browse_mode: match self.browse_mode {
                 BrowseMode::SoftwareHouse => "houses".to_string(),
                 BrowseMode::Alphabetical => "az".to_string(),
+                BrowseMode::NewThisWeek => "new_this_week".to_string(),
             },
             machine_filter: self.machine_filter,
             house_sort: self.house_sort,
@@ -1552,23 +1909,75 @@ impl SpeccyApp {
             first_run_notice_shown: self.first_run_notice_shown,
             tzx_vault_path: self.tzx_vault_path.clone(),
             next_vault_path: self.next_vault_path.clone(),
+            copy_to_library: self.copy_to_library,
+            library_path: self.library_path.clone(),
             key_bindings_path: self.key_bindings_path.clone(),
             code_sheets_path: self.code_sheets_path.clone(),
             auto_bypass_protection: self.auto_bypass_protection,
             preferred_models: self.preferred_models.clone(),
+            next_dev: self.next_dev_cfg.clone(),
+            tracked_versions: self.tracked_versions.clone(),
         }
+    }
+
+    fn effective_roots(&self) -> (String, String) {
+        effective_vault_roots(
+            self.copy_to_library,
+            &self.tzx_vault_path,
+            &self.next_vault_path,
+            &self.library_path,
+        )
+    }
+
+    fn open_settings_modal(&mut self, tab: usize) {
+        self.edit_tzx_vault_path = self.tzx_vault_path.clone();
+        self.edit_next_vault_path = self.next_vault_path.clone();
+        self.edit_copy_to_library = self.copy_to_library;
+        self.edit_library_path = if self.library_path.trim().is_empty() {
+            resolve_default_library_dir().to_string_lossy().to_string()
+        } else {
+            self.library_path.clone()
+        };
+        self.edit_key_bindings_path = self.key_bindings_path.clone();
+        self.edit_code_sheets_path = self.code_sheets_path.clone();
+        self.settings_tab = tab;
+        if tab == 2 {
+            self.deps_mgr.ensure_inspected();
+        }
+        self.vault_folders_modal = true;
+    }
+
+    fn start_vault_rescan(&mut self, is_first_run: bool) {
+        self.saved_house_name_pending = self
+            .catalog
+            .houses
+            .get(self.selected_house)
+            .map(|h| h.name.clone());
+        self.async_vault_scan = Some(spawn_async_vault_scan(
+            self.tzx_vault_path.clone(),
+            self.next_vault_path.clone(),
+            self.copy_to_library,
+            self.library_path.clone(),
+            is_first_run,
+        ));
     }
 
     fn poll_async_vault_scan(&mut self, now: f64) {
         let finished = if let Some(ref scan) = self.async_vault_scan {
             match scan.rx.try_recv() {
-                Ok(cat) => Some((cat, scan.is_first_run, scan.started_at.elapsed().as_secs_f32())),
+                Ok((cat, sync_stats, sync_err)) => Some((
+                    cat,
+                    sync_stats,
+                    sync_err,
+                    scan.is_first_run,
+                    scan.started_at.elapsed().as_secs_f32(),
+                )),
                 Err(_) => None,
             }
         } else {
             None
         };
-        if let Some((new_cat, is_first_run, secs)) = finished {
+        if let Some((new_cat, sync_stats, sync_err, is_first_run, secs)) = finished {
             let was_paused = self.scanner.paused.load(Ordering::Relaxed);
             self.catalog = new_cat;
             self.scanner = BackgroundMediaScanner::start(&self.catalog);
@@ -1605,17 +2014,31 @@ impl SpeccyApp {
                 .unwrap_or(0)
                 .min(self.catalog.houses.len().saturating_sub(1));
             self.async_vault_scan = None;
+            if let Some(err) = sync_err {
+                self.toasts.push("Library Copy Error", err, Role::Danger, now);
+            }
+            let sync_note = match sync_stats {
+                Some(st) if st.copied > 0 && st.skipped_existing > 0 => format!(
+                    "Copied {} new files ({} already in library) · ",
+                    st.copied, st.skipped_existing
+                ),
+                Some(st) if st.copied > 0 => format!("Copied {} files to library · ", st.copied),
+                Some(st) if st.skipped_existing > 0 => {
+                    format!("Library up to date ({} files) · ", st.skipped_existing)
+                }
+                _ => String::new(),
+            };
             let (title, msg, role) = if self.catalog.using_bundled_fallback || self.catalog.games.is_empty() {
                 (
                     "No Game Folders Configured",
-                    "No .tzx or .nex files found yet. Use Vault -> Vault Folders & Settings… to point Speccy to your game folders.".to_string(),
+                    "No supported 48K/128K/Next files found yet. Use Vault -> Vault Folders & Settings… to point Speccy to your game folders.".to_string(),
                     Role::Info,
                 )
             } else if is_first_run {
                 (
                     "Vault Ready",
                     format!(
-                        "{} games ({} tapes) ready in {:.1}s. Capturing previews in background — play anytime!",
+                        "{sync_note}{} games ({} files) ready in {:.1}s. Capturing previews in background — play anytime!",
                         self.catalog.games.len(),
                         self.catalog.total_tapes,
                         secs
@@ -1626,7 +2049,7 @@ impl SpeccyApp {
                 (
                     "Vault Ready",
                     format!(
-                        "{} games ({} tapes) indexed in {:.1}s.",
+                        "{sync_note}{} games ({} files) indexed in {:.1}s.",
                         self.catalog.games.len(),
                         self.catalog.total_tapes,
                         secs
@@ -1643,17 +2066,23 @@ impl SpeccyApp {
             return;
         };
         let found = scan.found_count.load(Ordering::Relaxed);
+        let copied = scan.copied_count.load(Ordering::Relaxed);
         let elapsed = scan.started_at.elapsed().as_secs_f32();
-        // Smooth asymptotic indeterminate progress bar (0.08..0.94) while walking folders
+        let active_n = if scan.copy_mode && found == 0 {
+            copied
+        } else {
+            found
+        };
+        // Smooth asymptotic indeterminate progress bar (0.08..0.94) while copying/walking folders
         let pulse = (elapsed * 0.55).sin() * 0.04;
-        let frac = (0.08 + (found as f32 / (found as f32 + 4500.0)) * 0.84 + pulse).clamp(0.06, 0.94);
+        let frac = (0.08 + (active_n as f32 / (active_n as f32 + 4500.0)) * 0.84 + pulse).clamp(0.06, 0.94);
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(24)))
             .show(ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                let card_w = 540.0_f32.min(avail.width() - 32.0);
-                let card_h = 250.0;
+                let card_w = 560.0_f32.min(avail.width() - 32.0);
+                let card_h = 260.0;
                 let center_rect = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
 
                 ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
@@ -1664,28 +2093,34 @@ impl SpeccyApp {
                             paint_spectrum_stripes(ui.painter(), sr.min, 26.0);
                             ui.add_space(6.0);
                             ui.vertical(|ui| {
-                                let title = if scan.is_first_run {
-                                    "First-Time Setup: Indexing Your TZX Vault"
+                                let title = if scan.copy_mode && found == 0 {
+                                    "Copying Playable Games to Speccy Library"
+                                } else if scan.is_first_run {
+                                    "First-Time Setup: Indexing Your Spectrum Vault"
                                 } else {
-                                    "Rescanning Your TZX Vault"
+                                    "Rescanning Your Spectrum Vault"
                                 };
                                 ui.label(RichText::new(title).strong().size(17.0).color(p.fg));
-                                ui.label(
-                                    RichText::new(format!(
+                                let sub = if scan.copy_mode {
+                                    format!("Library: {}", self.library_path)
+                                } else {
+                                    format!(
                                         "48K/128K: {}  ·  Next: {}",
                                         self.tzx_vault_path, self.next_vault_path
-                                    ))
-                                    .size(11.5)
-                                    .color(p.primary),
-                                );
+                                    )
+                                };
+                                ui.label(RichText::new(sub).size(11.5).color(p.primary));
                             });
                         });
 
                         ui.label(
-                            RichText::new(
-                                "Scanning for .tzx tapes and .nex ZX Spectrum Next games, grouping duplicate editions, \
-                                 and classifying software houses. Future launches open in milliseconds.",
-                            )
+                            RichText::new(if scan.copy_mode {
+                                "Copying supported 48K, 128K, TC2048, and Next games into your Speccy Library \
+                                 (skipping Manuals, Maps, Adverts, Newsletters, PDFs, etc.) and building the catalog."
+                            } else {
+                                "Scanning for supported 48K, 128K, TC2048, and Next game files in place, \
+                                 grouping duplicate editions, and classifying software houses. Future launches open in milliseconds."
+                            })
                             .size(12.5)
                             .color(p.fg_muted),
                         );
@@ -1694,14 +2129,14 @@ impl SpeccyApp {
 
                         ui.horizontal(|ui| {
                             icons::widget(ui, Icon::Folder, 15.0, p.primary, p.primary);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Discovered {found} .tzx / .nex files ({elapsed:.1}s)…"
-                                ))
-                                .strong()
-                                .size(12.5)
-                                .color(p.fg),
-                            );
+                            let prog_lbl = if scan.copy_mode && found == 0 {
+                                format!("Copied {copied} playable files so far ({elapsed:.1}s)…")
+                            } else if scan.copy_mode {
+                                format!("Copied {copied} new files · Indexed {found} games ({elapsed:.1}s)…")
+                            } else {
+                                format!("Discovered {found} playable files ({elapsed:.1}s)…")
+                            };
+                            ui.label(RichText::new(prog_lbl).strong().size(12.5).color(p.fg));
                         });
 
                         ui.label(
@@ -2072,6 +2507,18 @@ impl SpeccyApp {
             return;
         };
         let g_title = game.title.clone();
+        let g_key = normalize_title_key(&g_title);
+        let latest_ver_str = game
+            .version_upgrade
+            .as_ref()
+            .map(|u| u.newer_label.clone())
+            .or_else(|| ed.version.as_ref().map(|v| v.display.clone()))
+            .unwrap_or_default();
+        let played_ver_str = ed
+            .version
+            .as_ref()
+            .map(|v| v.display.clone())
+            .unwrap_or_else(|| ed.label.clone());
         let parsed_kb = self.key_bindings.lookup(&ed, &g_title).cloned();
         let parsed_cs = self
             .code_sheets
@@ -2079,13 +2526,38 @@ impl SpeccyApp {
             .cloned();
 
         if ed.is_next {
-            let raw = read_edition_bytes_shared(&ed).ok();
+            let is_zip = MediaFormat::from_file_name(&ed.file_name) == Some(MediaFormat::Zip);
+            let (nex_path, raw) = if is_zip {
+                match crate::formats::materialize_next_zip(
+                    Path::new(&ed.full_path),
+                    &crate::media::resolve_media_dir(),
+                ) {
+                    Ok((p, bytes)) => (p, Some(bytes)),
+                    Err(e) => {
+                        self.toasts.push("Next Load Error", e, Role::Danger, now);
+                        return;
+                    }
+                }
+            } else {
+                (
+                    std::path::PathBuf::from(&ed.full_path),
+                    read_edition_bytes_shared(&ed).ok(),
+                )
+            };
             let emb_load = raw
                 .as_deref()
                 .and_then(extract_nex_loading_screen_rgba);
             let nvm = self.next_vm.get_or_insert_with(NextVm::new);
-            match nvm.load_nex(Path::new(&ed.full_path), false) {
+            match nvm.load_nex(&nex_path, false) {
                 Ok(()) => {
+                    self.tracked_versions.insert(
+                        g_key,
+                        TrackedVersion {
+                            last_played_file: ed.file_name.clone(),
+                            last_played_version: played_ver_str,
+                            latest_known_version: latest_ver_str,
+                        },
+                    );
                     self.audio.clear();
                     nvm.clear_audio();
                     let mut saved_load = false;
@@ -2153,6 +2625,7 @@ impl SpeccyApp {
                     if e.boot_ok {
                         match e.machine_model.as_str() {
                             "128K" => Some(MachineModel::Spectrum128k),
+                            "TC2048" => Some(MachineModel::TimexTc2048),
                             "48K" => Some(MachineModel::Spectrum48k),
                             _ => None,
                         }
@@ -2162,7 +2635,8 @@ impl SpeccyApp {
                 })
             });
 
-        match self.vm.load_tzx_with_speed(
+        let fmt = MediaFormat::from_file_name(&ed.file_name).unwrap_or(MediaFormat::Tzx);
+        match self.vm.load_media_file(
             &ed.file_name,
             &ed.rel_path,
             &raw,
@@ -2172,6 +2646,14 @@ impl SpeccyApp {
             18_000,
         ) {
             Ok(outcome) => {
+                self.tracked_versions.insert(
+                    g_key,
+                    TrackedVersion {
+                        last_played_file: ed.file_name.clone(),
+                        last_played_version: played_ver_str,
+                        latest_known_version: latest_ver_str,
+                    },
+                );
                 let model = outcome.model.unwrap_or(self.vm.model());
                 self.audio.clear();
                 let mut saved_load = false;
@@ -2205,13 +2687,31 @@ impl SpeccyApp {
                     edition_idx,
                 };
                 self.scanner.playing_yield.store(true, Ordering::Relaxed);
-                let speed_lbl = match self.load_speed {
-                    LoadSpeedMode::Instaload => "Instaload",
-                    LoadSpeedMode::OriginalTapeSpeed => {
-                        if self.tape_sound {
-                            "Tape 1× (Sound On)"
-                        } else {
-                            "Tape 1× (Silent)"
+                let speed_lbl = if fmt.is_cartridge() {
+                    format!("{} Cartridge", fmt.badge())
+                } else if fmt.is_snapshot() {
+                    format!("{} Snapshot", fmt.badge())
+                } else if matches!(
+                    fmt,
+                    MediaFormat::Dsk
+                        | MediaFormat::Mgt
+                        | MediaFormat::Img
+                        | MediaFormat::Mdr
+                        | MediaFormat::Trd
+                        | MediaFormat::Scl
+                        | MediaFormat::Opd
+                        | MediaFormat::Wdr
+                ) {
+                    format!("{} Disk/Cart", fmt.badge())
+                } else {
+                    match self.load_speed {
+                        LoadSpeedMode::Instaload => format!("{} · Instaload", fmt.badge()),
+                        LoadSpeedMode::OriginalTapeSpeed => {
+                            if self.tape_sound {
+                                format!("{} · Tape 1× (Sound On)", fmt.badge())
+                            } else {
+                                format!("{} · Tape 1× (Silent)", fmt.badge())
+                            }
                         }
                     }
                 };
@@ -2226,6 +2726,161 @@ impl SpeccyApp {
                 self.toasts.push("Load Error", e, Role::Danger, now);
             }
         }
+    }
+
+    /// Hot-loads a freshly assembled `.nex` directly into the embedded `jnext` core.
+    fn hot_load_next_dev_nex(&mut self, nex_path: &Path, build_num: u64, duration_ms: u64, now: f64) {
+        let nvm = self.next_vm.get_or_insert_with(NextVm::new);
+        match nvm.load_nex(nex_path, false) {
+            Ok(()) => {
+                self.audio.clear();
+                nvm.clear_audio();
+                self.playing_is_next = true;
+                self.next_dev_active_path = Some(nex_path.to_path_buf());
+                self.active_kb = None;
+                self.active_cs = None;
+                self.paused = false;
+                self.accum_time = 0.0;
+                self.last_tick = Instant::now();
+                self.play_frames_since_boot = 0;
+                self.mode = AppMode::PlayingNextDev;
+                self.scanner.playing_yield.store(true, Ordering::Relaxed);
+                let fname = nex_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| nex_path.display().to_string());
+                self.toasts.push(
+                    format!("Hot-Loaded Build #{build_num}"),
+                    format!("{fname} ({duration_ms} ms) running in jnext"),
+                    Role::Success,
+                    now,
+                );
+            }
+            Err(e) => {
+                self.toasts
+                    .push("Next Hot-Load Error", e, Role::Danger, now);
+            }
+        }
+    }
+
+    /// Computes a short "newer version available" badge string for a multi-edition game,
+    /// using both vault edition version analysis and persisted `tracked_versions` play history.
+    fn version_upgrade_badge(&self, g: &VaultGame) -> Option<(String, String)> {
+        let upg = g.version_upgrade.as_ref()?;
+        let g_key = normalize_title_key(&g.title);
+        if let Some(tr) = self.tracked_versions.get(&g_key) {
+            // If the user already played the latest edition, show subtle up-to-date state?
+            // Still surface the multi-edition upgrade when an older edition was last played!
+            if let Some(latest_ed) = g.editions.get(upg.latest_edition_idx) {
+                if tr.last_played_file.eq_ignore_ascii_case(&latest_ed.file_name) {
+                    return None;
+                }
+                let from_lbl = if tr.last_played_version.is_empty() {
+                    upg.older_label.clone()
+                } else {
+                    tr.last_played_version.clone()
+                };
+                return Some((
+                    format!("New: {} -> {}", from_lbl, upg.newer_label),
+                    format!(
+                        "Newer version available ({from_lbl} -> {}): {}",
+                        upg.newer_label, latest_ed.file_name
+                    ),
+                ));
+            }
+        }
+        let latest_name = g
+            .editions
+            .get(upg.latest_edition_idx)
+            .map(|e| e.file_name.as_str())
+            .unwrap_or("");
+        Some((
+            format!("New: {} -> {}", upg.older_label, upg.newer_label),
+            format!(
+                "Newer version available ({} -> {}): {}",
+                upg.older_label, upg.newer_label, latest_name
+            ),
+        ))
+    }
+
+    /// Launches a freshly downloaded file from the New This Week tab immediately!
+    fn launch_downloaded_file(
+        &mut self,
+        path: &Path,
+        title: &str,
+        preferred_model: Option<MachineModel>,
+        now: f64,
+    ) {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.tap")
+            .to_string();
+        let fmt = MediaFormat::from_file_name(&fname);
+        if fmt == Some(MediaFormat::Nex) {
+            self.hot_load_next_dev_nex(path, 1, 0, now);
+            return;
+        }
+        if fmt == Some(MediaFormat::Zip) {
+            if let Some((_, MediaFormat::Nex)) = crate::formats::peek_zip_playable_entry(path) {
+                match crate::formats::materialize_next_zip(path, &crate::media::resolve_media_dir()) {
+                    Ok((nex_path, _)) => {
+                        self.hot_load_next_dev_nex(&nex_path, 1, 0, now);
+                        return;
+                    }
+                    Err(e) => {
+                        self.toasts.push("Next Load Error", e, Role::Danger, now);
+                        return;
+                    }
+                }
+            }
+        }
+        let Ok(raw) = fs::read(path) else {
+            self.toasts.push(
+                "Launch Error",
+                format!("Could not read downloaded file {}", path.display()),
+                Role::Danger,
+                now,
+            );
+            return;
+        };
+        // Find in catalog if already indexed after rescan; otherwise launch directly via VM!
+        let found = self.catalog.games.iter().enumerate().find_map(|(gi, g)| {
+            g.editions
+                .iter()
+                .position(|e| e.full_path.eq_ignore_ascii_case(&path.to_string_lossy()))
+                .map(|ei| (gi, ei))
+        });
+        if let Some((gi, ei)) = found {
+            self.launch_game(gi, ei, preferred_model, now);
+            return;
+        }
+        // Inject a transient VaultGame so the full Player UI, Inspector, and hotkeys work seamlessly!
+        let ed = TapeEdition {
+            label: "Downloaded from ZXInfo".to_string(),
+            file_name: fname.clone(),
+            rel_path: format!("Downloads\\{fname}"),
+            full_path: path.to_string_lossy().to_string(),
+            size_bytes: raw.len() as u64,
+            embedded_idx: None,
+            is_next: false,
+            version: None,
+        };
+        let gi = self.catalog.games.len();
+        self.catalog.games.push(VaultGame {
+            title: title.to_string(),
+            sort_key: title.to_ascii_lowercase(),
+            first_letter: title
+                .chars()
+                .find(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or('#'),
+            software_house: "ZXInfo Downloads".to_string(),
+            year: None,
+            editions: vec![ed],
+            version_upgrade: None,
+        });
+        self.launch_game(gi, 0, preferred_model, now);
     }
 
     fn set_fullscreen_game(&mut self, ctx: &egui::Context, enabled: bool) {
@@ -2342,8 +2997,10 @@ impl SpeccyApp {
                     let scan_paused = self.scanner.paused.load(Ordering::Relaxed);
                     let vault_menu = [
                         MenuEntry::Section("Library".into()),
-                        MenuEntry::command("folders", "Vault Folders & Settings…")
-                            .with_icon(Icon::Folder),
+                        MenuEntry::command("folders", "Settings & Dependency Manager…")
+                            .with_icon(Icon::Settings),
+                        MenuEntry::command("deps", "Dependencies & Updates…")
+                            .with_icon(Icon::Package),
                         MenuEntry::command("rescan", "Rescan Vault Folders")
                             .with_icon(Icon::Refresh),
                         MenuEntry::command("rescan_load", "Find Missing Loading Screens")
@@ -2356,26 +3013,24 @@ impl SpeccyApp {
                     if let Some(cmd) = menu_button(ui, p, "Vault", 250.0, &vault_menu) {
                         match cmd {
                             "folders" => {
-                                self.edit_tzx_vault_path = self.tzx_vault_path.clone();
-                                self.edit_next_vault_path = self.next_vault_path.clone();
-                                self.edit_key_bindings_path = self.key_bindings_path.clone();
-                                self.edit_code_sheets_path = self.code_sheets_path.clone();
-                                self.vault_folders_modal = true;
+                                self.open_settings_modal(0);
+                            }
+                            "deps" => {
+                                self.open_settings_modal(2);
                             }
                             "rescan" => {
-                                self.saved_house_name_pending = self
-                                    .catalog
-                                    .houses
-                                    .get(self.selected_house)
-                                    .map(|h| h.name.clone());
-                                self.async_vault_scan = Some(spawn_async_vault_scan(
-                                    self.tzx_vault_path.clone(),
-                                    self.next_vault_path.clone(),
-                                    false,
-                                ));
+                                self.start_vault_rescan(false);
                                 self.toasts.push(
-                                    "Rescanning Vault",
-                                    "Indexing TZX and Next folders in the background…",
+                                    if self.copy_to_library {
+                                        "Syncing & Rescanning Library"
+                                    } else {
+                                        "Rescanning Vault"
+                                    },
+                                    if self.copy_to_library {
+                                        "Copying new playable games to Speccy Library and rescanning…"
+                                    } else {
+                                        "Indexing game folders in the background…"
+                                    },
                                     Role::Info,
                                     now,
                                 );
@@ -2432,6 +3087,10 @@ impl SpeccyApp {
                         ),
                         MenuEntry::command("lenslok", "Lenslok Prism Decoder…")
                             .with_icon(Icon::Sparkles),
+                        MenuEntry::Separator,
+                        MenuEntry::Section("Developer".into()),
+                        MenuEntry::command("next_dev", "Next Developer Loop (Watch & Hot-Load)…")
+                            .with_icon(Icon::Terminal),
                         MenuEntry::Separator,
                         MenuEntry::check("insp", "Player Inspector Panel", !self.inspector_collapsed),
                     ];
@@ -2490,43 +3149,111 @@ impl SpeccyApp {
                                     );
                                 }
                             }
+                            "next_dev" => {
+                                self.next_dev_modal = !self.next_dev_modal;
+                            }
                             "insp" => self.inspector_collapsed = !self.inspector_collapsed,
                             _ => {}
                         }
                     }
 
-                    // Always-accessible Loader Speed gliding pill ([ Instant | Tape 1× ]) + Tape Sound chip
-                    ui.add_space(6.0);
-                    let mut spd_idx = match self.load_speed {
-                        LoadSpeedMode::Instaload => 0,
-                        LoadSpeedMode::OriginalTapeSpeed => 1,
-                    };
-                    if segmented_pill(ui, p, "loader_speed", &["Instant", "Tape 1×"], &mut spd_idx) {
-                        self.load_speed = if spd_idx == 0 {
-                            LoadSpeedMode::Instaload
-                        } else {
-                            LoadSpeedMode::OriginalTapeSpeed
+                    // Loader Speed gliding pill ([ Instant | Tape 1× ]) shown during gameplay
+                    // (also always accessible in Emulation menu & Edition Picker)
+                    if matches!(self.mode, AppMode::Playing { .. }) && !self.playing_is_next {
+                        ui.add_space(4.0);
+                        let mut spd_idx = match self.load_speed {
+                            LoadSpeedMode::Instaload => 0,
+                            LoadSpeedMode::OriginalTapeSpeed => 1,
                         };
-                        let msg = if spd_idx == 0 {
-                            "Games will launch immediately via Instaload."
-                        } else {
-                            "Games will load at authentic 1× original tape speed."
-                        };
-                        self.toasts.push("Tape Loader Mode", msg, Role::Info, now);
-                    }
-                    if self.load_speed == LoadSpeedMode::OriginalTapeSpeed {
-                        let snd_lbl = if self.tape_sound { "Tape Audio: On" } else { "Tape Audio: Off" };
-                        if chip(ui, p, snd_lbl, self.tape_sound).clicked() {
-                            self.tape_sound = !self.tape_sound;
-                            self.vm.tape_sound_enabled = self.tape_sound;
+                        if compact_segmented_pill(
+                            ui,
+                            p,
+                            "loader_speed",
+                            &["Instant", "Tape 1×"],
+                            &mut spd_idx,
+                            56.0,
+                        ) {
+                            self.load_speed = if spd_idx == 0 {
+                                LoadSpeedMode::Instaload
+                            } else {
+                                LoadSpeedMode::OriginalTapeSpeed
+                            };
+                            let msg = if spd_idx == 0 {
+                                "Games will launch immediately via Instaload."
+                            } else {
+                                "Games will load at authentic 1× original tape speed."
+                            };
+                            self.toasts.push("Tape Loader Mode", msg, Role::Info, now);
                         }
+                        if self.load_speed == LoadSpeedMode::OriginalTapeSpeed {
+                            let snd_lbl = if self.tape_sound {
+                                "Tape Audio: On"
+                            } else {
+                                "Tape Audio: Off"
+                            };
+                            if chip(ui, p, snd_lbl, self.tape_sound).clicked() {
+                                self.tape_sound = !self.tape_sound;
+                                self.vm.tape_sound_enabled = self.tape_sound;
+                            }
+                        }
+                    }
+
+                    // Quick Next Dev Loop toggle button (real ModernUI Fluent Duotone icon — zero tofu!)
+                    ui.add_space(4.0);
+                    let dev_role = match self.next_dev_loop.status {
+                        NextDevStatus::Ok | NextDevStatus::Watching => Role::Success,
+                        NextDevStatus::Building => Role::Warning,
+                        NextDevStatus::Error => Role::Danger,
+                        NextDevStatus::Idle => Role::Secondary,
+                    };
+                    let dev_icon = if self.next_dev_loop.is_watching() {
+                        Icon::Zap
+                    } else {
+                        Icon::Terminal
+                    };
+                    if modern_button(
+                        ui,
+                        p,
+                        "Dev",
+                        dev_role,
+                        if self.next_dev_modal || self.next_dev_loop.is_watching() {
+                            ButtonVariant::Filled
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        Some(dev_icon),
+                    )
+                    .on_hover_text("Next Developer Loop: watch project folder, assemble with sjasmplus/asm198x, and hot-load .nex into jnext")
+                    .clicked()
+                    {
+                        self.next_dev_modal = !self.next_dev_modal;
+                    }
+
+                    // Top-level Settings & Dependency Manager button (ModernUI standard)
+                    if modern_button(
+                        ui,
+                        p,
+                        "Settings",
+                        Role::Secondary,
+                        if self.vault_folders_modal {
+                            ButtonVariant::Filled
+                        } else {
+                            ButtonVariant::Outline
+                        },
+                        Some(Icon::Settings),
+                    )
+                    .on_hover_text("Settings, ModernUI Themes & Icons, Vault Folders, and Dependency Manager")
+                    .clicked()
+                    {
+                        self.open_settings_modal(self.settings_tab);
+                        self.deps_mgr.ensure_inspected();
                     }
 
                     // Right-aligned ModernRust controls: Theme picker + Gliding Segmented Pills + Search
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("zx-theme-picker")
                             .selected_text(self.preset.label())
-                            .width(110.0)
+                            .width(96.0)
                             .show_ui(ui, |ui| {
                                 for &pr in ThemePreset::ALL {
                                     ui.selectable_value(&mut self.preset, pr, pr.label());
@@ -2534,71 +3261,76 @@ impl SpeccyApp {
                             });
 
                         if self.mode == AppMode::Library {
-                            ui.add_space(5.0);
-                            let mut prev_idx = match self.preview_mode {
-                                PreviewMode::Both => 0,
-                                PreviewMode::Loading => 1,
-                                PreviewMode::Gameplay => 2,
-                            };
-                            if compact_segmented_pill(
-                                ui,
-                                p,
-                                "preview_mode",
-                                &["Both", "Load", "Play"],
-                                &mut prev_idx,
-                                50.0,
-                            ) {
-                                self.preview_mode = match prev_idx {
-                                    0 => PreviewMode::Both,
-                                    1 => PreviewMode::Loading,
-                                    _ => PreviewMode::Gameplay,
+                            if self.browse_mode != BrowseMode::NewThisWeek {
+                                ui.add_space(4.0);
+                                let mut prev_idx = match self.preview_mode {
+                                    PreviewMode::Both => 0,
+                                    PreviewMode::Loading => 1,
+                                    PreviewMode::Gameplay => 2,
                                 };
+                                if compact_segmented_pill(
+                                    ui,
+                                    p,
+                                    "preview_mode",
+                                    &["Both", "Load", "Play"],
+                                    &mut prev_idx,
+                                    42.0,
+                                ) {
+                                    self.preview_mode = match prev_idx {
+                                        0 => PreviewMode::Both,
+                                        1 => PreviewMode::Loading,
+                                        _ => PreviewMode::Gameplay,
+                                    };
+                                }
+
+                                ui.add_space(4.0);
+                                let mut mf_idx = match self.machine_filter {
+                                    MachineFilter::Both => 0,
+                                    MachineFilter::Only48k => 1,
+                                    MachineFilter::Only128k => 2,
+                                    MachineFilter::OnlyTc2048 => 3,
+                                    MachineFilter::OnlyNext => 4,
+                                };
+                                if compact_segmented_pill(
+                                    ui,
+                                    p,
+                                    "machine_filter",
+                                    &["All", "48K", "128K", "TC2048", "Next"],
+                                    &mut mf_idx,
+                                    46.0,
+                                ) {
+                                    self.machine_filter = match mf_idx {
+                                        1 => MachineFilter::Only48k,
+                                        2 => MachineFilter::Only128k,
+                                        3 => MachineFilter::OnlyTc2048,
+                                        4 => MachineFilter::OnlyNext,
+                                        _ => MachineFilter::Both,
+                                    };
+                                }
                             }
 
-                            ui.add_space(5.0);
-                            let mut mf_idx = match self.machine_filter {
-                                MachineFilter::Both => 0,
-                                MachineFilter::Only48k => 1,
-                                MachineFilter::Only128k => 2,
-                                MachineFilter::OnlyNext => 3,
-                            };
-                            if compact_segmented_pill(
-                                ui,
-                                p,
-                                "machine_filter",
-                                &["All", "48K", "128K", "Next"],
-                                &mut mf_idx,
-                                44.0,
-                            ) {
-                                self.machine_filter = match mf_idx {
-                                    1 => MachineFilter::Only48k,
-                                    2 => MachineFilter::Only128k,
-                                    3 => MachineFilter::OnlyNext,
-                                    _ => MachineFilter::Both,
-                                };
-                            }
-
-                            ui.add_space(5.0);
+                            ui.add_space(4.0);
                             let mut br_idx = match self.browse_mode {
                                 BrowseMode::SoftwareHouse => 0,
                                 BrowseMode::Alphabetical => 1,
+                                BrowseMode::NewThisWeek => 2,
                             };
                             if compact_segmented_pill(
                                 ui,
                                 p,
                                 "browse_mode",
-                                &["Houses", "A–Z"],
+                                &["Houses", "A–Z", "New Week"],
                                 &mut br_idx,
-                                56.0,
+                                66.0,
                             ) {
-                                self.browse_mode = if br_idx == 0 {
-                                    BrowseMode::SoftwareHouse
-                                } else {
-                                    BrowseMode::Alphabetical
+                                self.browse_mode = match br_idx {
+                                    0 => BrowseMode::SoftwareHouse,
+                                    1 => BrowseMode::Alphabetical,
+                                    _ => BrowseMode::NewThisWeek,
                                 };
                             }
 
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             // Fluent search input with vector Search icon
                             Frame::new()
                                 .fill(p.input_bg)
@@ -2629,7 +3361,7 @@ impl SpeccyApp {
                                             egui::TextEdit::singleline(&mut self.search_query)
                                                 .id(search_id)
                                                 .hint_text("Search games…")
-                                                .desired_width(142.0)
+                                                .desired_width(126.0)
                                                 .frame(Frame::NONE),
                                         );
                                         icons::widget(ui, Icon::Search, 14.0, p.fg_muted, p.primary);
@@ -2652,15 +3384,17 @@ impl SpeccyApp {
             .show(ui, |ui| {
                 if let Some(ref scan) = self.async_vault_scan {
                     let found = scan.found_count.load(Ordering::Relaxed);
+                    let copied = scan.copied_count.load(Ordering::Relaxed);
+                    let msg = if scan.copy_mode && found == 0 {
+                        format!("Copying playable games to Speccy Library… {copied} files copied")
+                    } else if scan.copy_mode {
+                        format!("Syncing library ({copied} copied) · Indexing {found} files…")
+                    } else {
+                        format!("Indexing vault in background… {found} playable files discovered so far")
+                    };
                     ui.horizontal(|ui| {
                         icons::widget(ui, Icon::Clock, 14.0, p.primary, p.primary);
-                        ui.label(
-                            RichText::new(format!(
-                                "Indexing TZX vault in background… {found} .tzx tapes discovered so far"
-                            ))
-                            .size(12.0)
-                            .color(p.fg_muted),
-                        );
+                        ui.label(RichText::new(msg).size(12.0).color(p.fg_muted));
                     });
                     return;
                 }
@@ -2718,19 +3452,18 @@ impl SpeccyApp {
                             .on_hover_text("Rescan TZX and Next vault folders for new games")
                             .clicked()
                             {
-                                self.saved_house_name_pending = self
-                                    .catalog
-                                    .houses
-                                    .get(self.selected_house)
-                                    .map(|h| h.name.clone());
-                                self.async_vault_scan = Some(spawn_async_vault_scan(
-                                    self.tzx_vault_path.clone(),
-                                    self.next_vault_path.clone(),
-                                    false,
-                                ));
+                                self.start_vault_rescan(false);
                                 self.toasts.push(
-                                    "Rescanning Vault",
-                                    "Indexing TZX and Next folders in the background…",
+                                    if self.copy_to_library {
+                                        "Syncing & Rescanning Library"
+                                    } else {
+                                        "Rescanning Vault"
+                                    },
+                                    if self.copy_to_library {
+                                        "Copying new playable games to Speccy Library and rescanning…"
+                                    } else {
+                                        "Indexing game folders in the background…"
+                                    },
                                     Role::Info,
                                     now,
                                 );
@@ -2779,6 +3512,10 @@ impl SpeccyApp {
     }
 
     fn render_library(&mut self, ui: &mut egui::Ui, p: &ThemePalette, now: f64) {
+        if self.browse_mode == BrowseMode::NewThisWeek {
+            self.render_new_this_week(ui, p, now);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let cur_rev = self.scanner.revision.load(Ordering::Relaxed);
         let scan_paused = self.scanner.paused.load(Ordering::Relaxed);
@@ -3052,6 +3789,7 @@ impl SpeccyApp {
                 })
                 .map(|(i, _)| i)
                 .collect(),
+            BrowseMode::NewThisWeek => Vec::new(),
         };
 
         // Main Central Library Canvas
@@ -3137,6 +3875,7 @@ impl SpeccyApp {
                     MachineFilter::Both => "",
                     MachineFilter::Only48k => " · 48K Only",
                     MachineFilter::Only128k => " · 128K Only",
+                    MachineFilter::OnlyTc2048 => " · TC2048 Only",
                     MachineFilter::OnlyNext => " · Next Only",
                 };
                 let heading = if !q_lower.is_empty() {
@@ -3193,6 +3932,7 @@ impl SpeccyApp {
                             MachineFilter::Both => "All",
                             MachineFilter::Only48k => "48K",
                             MachineFilter::Only128k => "128K",
+                            MachineFilter::OnlyTc2048 => "TC2048",
                             MachineFilter::OnlyNext => "Next",
                         };
                         format!("No {mf_lbl} Games in This View")
@@ -3200,7 +3940,7 @@ impl SpeccyApp {
                         "No Games in This View".to_string()
                     };
                     let empty_desc = if self.catalog.games.is_empty() {
-                        "Speccy does not include any games. Point Speccy to your own ZX Spectrum 48K/128K (.tzx) or ZX Spectrum Next (.nex) folders to scan and play your collection."
+                        "Speccy does not include any games. Point Speccy to your own ZX Spectrum (.tzx, .tap, .z80, .sna, .szx) or ZX Spectrum Next (.nex) folders to scan and play your collection."
                             .to_string()
                     } else if self.machine_filter == MachineFilter::OnlyNext {
                         format!(
@@ -3228,11 +3968,7 @@ impl SpeccyApp {
                             )
                             .clicked()
                             {
-                                self.edit_tzx_vault_path = self.tzx_vault_path.clone();
-                                self.edit_next_vault_path = self.next_vault_path.clone();
-                                self.edit_key_bindings_path = self.key_bindings_path.clone();
-                                self.edit_code_sheets_path = self.code_sheets_path.clone();
-                                self.vault_folders_modal = true;
+                                self.open_settings_modal(0);
                             }
                             if self.machine_filter != MachineFilter::Both
                                 && modern_button(
@@ -3385,12 +4121,15 @@ impl SpeccyApp {
                                                                         false,
                                                                     );
                                                                 } else {
+                                                                    let fmt_tag = MediaFormat::from_file_name(&thumb_ed.file_name)
+                                                                        .map(|f| f.badge())
+                                                                        .unwrap_or(if thumb_ed.is_next { "NEX" } else { "TZX" });
                                                                     paint_thumb_box(
                                                                         ui,
                                                                         p,
                                                                         vec2(tw, th),
                                                                         None,
-                                                                        if thumb_ed.is_next { "NEX" } else { "TZX" },
+                                                                        fmt_tag,
                                                                         accent,
                                                                         is_scanning,
                                                                     );
@@ -3445,10 +4184,12 @@ impl SpeccyApp {
                                                                     let m_role = match model_lbl.as_str() {
                                                                         "Next" => Role::Success,
                                                                         "128K" => Role::Primary,
+                                                                        "TC2048" => Role::Warning,
                                                                         _ => Role::Info,
                                                                     };
+                                                                    let badge_w = if model_lbl.len() > 4 { 48.0 } else { 38.0 };
                                                                     let (br, _) = ui.allocate_exact_size(
-                                                                        vec2(38.0, 18.0),
+                                                                        vec2(badge_w, 18.0),
                                                                         Sense::hover(),
                                                                     );
                                                                     ui.painter().rect_filled(
@@ -3463,17 +4204,49 @@ impl SpeccyApp {
                                                                         FontId::proportional(10.5),
                                                                         p.role_color(m_role),
                                                                     );
+                                                                    let fmt_tag = MediaFormat::from_file_name(&thumb_ed.file_name)
+                                                                        .map(|f| f.badge())
+                                                                        .unwrap_or("TZX");
                                                                     let meta = if let Some(ref yr) = g.year {
-                                                                        format!("{yr} · {} KB", (thumb_ed.size_bytes / 1024).max(1))
+                                                                        format!("{fmt_tag} · {yr} · {} KB", (thumb_ed.size_bytes / 1024).max(1))
                                                                     } else {
-                                                                        format!("{} KB", (thumb_ed.size_bytes / 1024).max(1))
+                                                                        format!("{fmt_tag} · {} KB", (thumb_ed.size_bytes / 1024).max(1))
                                                                     };
                                                                     ui.label(
                                                                         RichText::new(meta)
-                                                                            .size(11.0)
+                                                                            .size(10.5)
                                                                             .color(p.fg_muted),
                                                                     );
                                                                 });
+
+                                                                if match_ed_cnt > 1 {
+                                                                    if let Some((upg_short, upg_tip)) = self.version_upgrade_badge(&g) {
+                                                                        ui.add_space(2.0);
+                                                                        let (ur, uresp) = ui.allocate_exact_size(
+                                                                            vec2((upg_short.len() as f32 * 6.4 + 14.0).min(ui.available_width().max(90.0)), 17.0),
+                                                                            Sense::hover(),
+                                                                        );
+                                                                        ui.painter().rect_filled(
+                                                                            ur,
+                                                                            CornerRadius::same(4),
+                                                                            p.role_subtle_bg(Role::Success),
+                                                                        );
+                                                                        ui.painter().rect_stroke(
+                                                                            ur,
+                                                                            CornerRadius::same(4),
+                                                                            Stroke::new(1.0, p.role_color(Role::Success).gamma_multiply(0.65)),
+                                                                            StrokeKind::Inside,
+                                                                        );
+                                                                        ui.painter().text(
+                                                                            ur.center(),
+                                                                            Align2::CENTER_CENTER,
+                                                                            truncate_text(&upg_short, 24),
+                                                                            FontId::proportional(10.0),
+                                                                            p.role_color(Role::Success),
+                                                                        );
+                                                                        uresp.on_hover_text(upg_tip);
+                                                                    }
+                                                                }
 
                                                                 ui.with_layout(
                                                                     egui::Layout::bottom_up(egui::Align::LEFT),
@@ -3498,7 +4271,7 @@ impl SpeccyApp {
                                                                             "Play",
                                                                             Role::Primary,
                                                                             ButtonVariant::Filled,
-                                                                            Some(Icon::Sparkles),
+                                                                            Some(Icon::Play),
                                                                         )
                                                                         .clicked()
                                                                         {
@@ -3622,13 +4395,24 @@ impl SpeccyApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "{} · {} .tzx releases",
+                                "{} · {} releases",
                                 g.software_house,
                                 modal_ed_indices.len()
                             ))
                             .size(12.5)
                             .color(accent),
                         );
+                        if let Some((ref upg_short, ref upg_tip)) = self.version_upgrade_badge(&g) {
+                            ui.add_space(6.0);
+                            icons::widget(ui, Icon::ArrowUpCircle, 14.0, p.success, p.success);
+                            ui.label(
+                                RichText::new(upg_short)
+                                    .strong()
+                                    .size(11.5)
+                                    .color(p.success),
+                            )
+                            .on_hover_text(upg_tip);
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if modern_button(
                                 ui,
@@ -3742,10 +4526,12 @@ impl SpeccyApp {
                                                     let m_role = match m_lbl.as_str() {
                                                         "Next" => Role::Success,
                                                         "128K" => Role::Primary,
+                                                        "TC2048" => Role::Warning,
                                                         _ => Role::Info,
                                                     };
+                                                    let bw = if m_lbl.len() > 4 { 48.0 } else { 38.0 };
                                                     let (br, _) = ui.allocate_exact_size(
-                                                        vec2(38.0, 18.0),
+                                                        vec2(bw, 18.0),
                                                         Sense::hover(),
                                                     );
                                                     ui.painter().rect_filled(
@@ -3766,6 +4552,32 @@ impl SpeccyApp {
                                                             .size(13.5)
                                                             .color(p.fg),
                                                     );
+                                                    if let Some(ref ver) = ed.version {
+                                                        ui.label(
+                                                            RichText::new(format!("[{}]", ver.display))
+                                                                .size(11.0)
+                                                                .color(p.primary),
+                                                        );
+                                                    }
+                                                    if let Some(ref upg) = g.version_upgrade {
+                                                        if ei == upg.latest_edition_idx {
+                                                            ui.label(
+                                                                RichText::new("LATEST")
+                                                                    .strong()
+                                                                    .size(10.5)
+                                                                    .color(p.success),
+                                                            );
+                                                        } else {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Newer available -> {}",
+                                                                    upg.newer_label
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(p.warning),
+                                                            );
+                                                        }
+                                                    }
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.label(
@@ -3895,7 +4707,7 @@ impl SpeccyApp {
                                     "Play Next",
                                     Role::Success,
                                     ButtonVariant::Filled,
-                                    Some(Icon::Sparkles),
+                                    Some(Icon::Play),
                                 )
                                 .clicked()
                                 {
@@ -3908,11 +4720,24 @@ impl SpeccyApp {
                                     "Play Auto",
                                     Role::Primary,
                                     ButtonVariant::Filled,
-                                    Some(Icon::Sparkles),
+                                    Some(Icon::Play),
                                 )
                                 .clicked()
                                 {
                                     chosen = Some((modal_sel, None));
+                                }
+                                if modern_button(
+                                    ui,
+                                    p,
+                                    "Play TC2048",
+                                    Role::Warning,
+                                    ButtonVariant::Outline,
+                                    None,
+                                )
+                                .on_hover_text("Launch in Timex TC2048 mode (port $FF hi-res 512×192 & hi-colour 8×1)")
+                                .clicked()
+                                {
+                                    chosen = Some((modal_sel, Some(MachineModel::TimexTc2048)));
                                 }
                                 if modern_button(
                                     ui,
@@ -4033,7 +4858,8 @@ impl SpeccyApp {
         if f6 && !self.playing_is_next {
             let next_m = match self.vm.model() {
                 MachineModel::Spectrum48k | MachineModel::SpectrumNext => MachineModel::Spectrum128k,
-                MachineModel::Spectrum128k => MachineModel::Spectrum48k,
+                MachineModel::Spectrum128k => MachineModel::TimexTc2048,
+                MachineModel::TimexTc2048 => MachineModel::Spectrum48k,
             };
             self.launch_game(game_idx, edition_idx, Some(next_m), now);
         }
@@ -4071,7 +4897,9 @@ impl SpeccyApp {
             1.0 / 50.0
         } else {
             match self.vm.model() {
-                MachineModel::Spectrum48k | MachineModel::SpectrumNext => 1.0 / 50.08,
+                MachineModel::Spectrum48k
+                | MachineModel::TimexTc2048
+                | MachineModel::SpectrumNext => 1.0 / 50.08,
                 MachineModel::Spectrum128k => 1.0 / 50.02,
             }
         };
@@ -4175,15 +5003,15 @@ impl SpeccyApp {
         }
         ctx.request_repaint();
 
-        // Update live ZX Spectrum / Next GPU texture in-place
+        // Update live ZX Spectrum / Timex TC2048 / Next GPU texture in-place
         let disp_img = if self.playing_is_next {
             if let Some(ref nvm) = self.next_vm {
                 ColorImage::from_rgba_unmultiplied([nvm.fb_w, nvm.fb_h], &nvm.rgba_frame)
             } else {
-                ColorImage::from_rgba_unmultiplied([FULL_W, FULL_H], &self.vm.rgba_frame)
+                ColorImage::from_rgba_unmultiplied([self.vm.fb_w, self.vm.fb_h], &self.vm.rgba_frame)
             }
         } else {
-            ColorImage::from_rgba_unmultiplied([FULL_W, FULL_H], &self.vm.rgba_frame)
+            ColorImage::from_rgba_unmultiplied([self.vm.fb_w, self.vm.fb_h], &self.vm.rgba_frame)
         };
         match self.display_tex.as_mut() {
             Some(tex) => tex.set(disp_img, TextureOptions::NEAREST),
@@ -4244,7 +5072,7 @@ impl SpeccyApp {
                                 "Fullscreen",
                                 Role::Primary,
                                 ButtonVariant::Outline,
-                                None,
+                                Some(Icon::Maximize),
                             )
                             .on_hover_text("Play pure borderless fullscreen — game only (Shift+F)")
                             .clicked()
@@ -4257,7 +5085,7 @@ impl SpeccyApp {
                                 if self.paused { "Resume" } else { "Pause" },
                                 if self.paused { Role::Warning } else { Role::Secondary },
                                 ButtonVariant::Outline,
-                                None,
+                                Some(if self.paused { Icon::Play } else { Icon::Pause }),
                             )
                             .clicked()
                             {
@@ -4398,22 +5226,30 @@ impl SpeccyApp {
                                     None,
                                 );
                             } else {
-                                let is_128 = self.vm.model() == MachineModel::Spectrum128k;
+                                let (m_lbl, m_role, next_m) = match self.vm.model() {
+                                    MachineModel::Spectrum128k => (
+                                        "ZX 128K",
+                                        Role::Primary,
+                                        MachineModel::TimexTc2048,
+                                    ),
+                                    MachineModel::TimexTc2048 => (
+                                        "TC2048",
+                                        Role::Warning,
+                                        MachineModel::Spectrum48k,
+                                    ),
+                                    _ => ("ZX 48K", Role::Info, MachineModel::Spectrum128k),
+                                };
                                 if modern_button(
                                     ui,
                                     p,
-                                    if is_128 { "ZX 128K" } else { "ZX 48K" },
-                                    if is_128 { Role::Primary } else { Role::Info },
+                                    m_lbl,
+                                    m_role,
                                     ButtonVariant::Pill,
-                                    None,
+                                    Some(Icon::Cpu),
                                 )
+                                .on_hover_text("Click or press F6 to cycle 48K -> 128K -> Timex TC2048")
                                 .clicked()
                                 {
-                                    let next_m = if is_128 {
-                                        MachineModel::Spectrum48k
-                                    } else {
-                                        MachineModel::Spectrum128k
-                                    };
                                     self.launch_game(game_idx, edition_idx, Some(next_m), now);
                                 }
                             }
@@ -4519,6 +5355,17 @@ impl SpeccyApp {
                                         .size(12.0)
                                         .color(p.fg),
                                     );
+                                    if self.vm.model() == MachineModel::TimexTc2048 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Port $FF: 0x{:02X} · {}",
+                                                self.vm.bus.port_ff,
+                                                self.vm.bus.timex_mode_label()
+                                            ))
+                                            .size(11.5)
+                                            .color(p.warning),
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(format!(
                                             "RAM Bank @ 0xC000: {}  |  Screen: Bank {}",
@@ -4949,21 +5796,23 @@ impl SpeccyApp {
                         256.0,
                     )
                 } else if self.fullscreen_game {
-                    // Pure borderless fullscreen: crop out the 24px Spectrum ULA border so ONLY
-                    // the 256×192 active game display fills the screen at crisp 4:3 with zero chrome.
+                    // Pure borderless fullscreen: crop out the ULA border so ONLY
+                    // the active game display (256×192 or TC2048 512×192) fills the screen at crisp 4:3.
                     let aspect = SCREEN_W as f32 / SCREEN_H as f32;
                     let (dw, dh) = if avail.x / avail.y.max(1.0) > aspect {
                         (avail.y * aspect, avail.y)
                     } else {
                         (avail.x, avail.x / aspect)
                     };
+                    let (bx, sw, fw) = if self.vm.fb_w == HIRES_FULL_W {
+                        (HIRES_BORDER_X as f32, HIRES_SCREEN_W as f32, HIRES_FULL_W as f32)
+                    } else {
+                        (BORDER_PX as f32, SCREEN_W as f32, FULL_W as f32)
+                    };
                     let uv = Rect::from_min_max(
+                        pos2(bx / fw, BORDER_PX as f32 / FULL_H as f32),
                         pos2(
-                            BORDER_PX as f32 / FULL_W as f32,
-                            BORDER_PX as f32 / FULL_H as f32,
-                        ),
-                        pos2(
-                            (BORDER_PX + SCREEN_W) as f32 / FULL_W as f32,
+                            (bx + sw) / fw,
                             (BORDER_PX + SCREEN_H) as f32 / FULL_H as f32,
                         ),
                     );
@@ -4973,6 +5822,7 @@ impl SpeccyApp {
                         SCREEN_H as f32,
                     )
                 } else {
+                    // Always maintain authentic 4:3 TV pixel aspect (304:240) even in 608×240 TC2048 Hi-Res!
                     let aspect = FULL_W as f32 / FULL_H as f32;
                     let (dw, dh) = if avail.x / avail.y.max(1.0) > aspect {
                         (avail.y * aspect, avail.y)
@@ -5337,10 +6187,10 @@ impl SpeccyApp {
                                     if modern_button(
                                         ui,
                                         p,
-                                        "−",
+                                        "-",
                                         Role::Secondary,
                                         ButtonVariant::Outline,
-                                        None,
+                                        Some(Icon::Minus),
                                     )
                                     .clicked()
                                     {
@@ -5532,7 +6382,8 @@ impl SpeccyApp {
         if !self.vault_folders_modal {
             return;
         }
-        let mut close_modal = ctx.input(|i| i.key_pressed(Key::Escape));
+        let busy_updating = self.deps_mgr.updating;
+        let mut close_modal = !busy_updating && ctx.input(|i| i.key_pressed(Key::Escape));
         let mut save_and_rescan = false;
 
         let screen_r = ctx.content_rect();
@@ -5543,19 +6394,19 @@ impl SpeccyApp {
                 let (_, resp) = ui.allocate_exact_size(screen_r.size(), Sense::click());
                 ui.painter()
                     .rect_filled(screen_r, 0.0, Color32::from_black_alpha(155));
-                if resp.clicked() {
+                if resp.clicked() && !busy_updating {
                     close_modal = true;
                 }
             });
 
-        egui::Window::new("Vault Folders & Settings")
+        egui::Window::new("Settings & Dependency Manager")
             .id(Id::unique("zx-vault-folders-modal"))
             .order(Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(560.0)
-            .max_width(560.0)
+            .default_width(680.0)
+            .max_width(680.0)
             .frame(
                 Frame::new()
                     .fill(p.surface)
@@ -5565,38 +6416,457 @@ impl SpeccyApp {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
+
+                // Tab bar: Vault Folders | ModernUI Appearance | Dependencies & Tools
+                ui.horizontal(|ui| {
+                    let mut tab = self.settings_tab;
+                    if segmented_pill(
+                        ui,
+                        p,
+                        "settings_modal_tabs",
+                        &["Vault Folders", "ModernUI Appearance", "Dependencies & Tools"],
+                        &mut tab,
+                    ) {
+                        self.settings_tab = tab;
+                        if tab == 2 {
+                            self.deps_mgr.ensure_inspected();
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !busy_updating
+                            && modern_button(
+                                ui,
+                                p,
+                                "Close",
+                                Role::Secondary,
+                                ButtonVariant::Ghost,
+                                Some(Icon::Close),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+
+                if self.settings_tab == 1 {
+                    // Tab 2: Full ModernUI Appearance (11 Themes + Fluent Duotone / Monochrome Icons)
+                    section_card(ui, p, Some("ModernUI Themes (11 Presets)"), |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Powered by asteng88/ModernUI — unified Windows 11 Fluent & semantic palettes.",
+                            )
+                            .size(11.5)
+                            .color(p.fg_muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for &pr in ThemePreset::ALL {
+                                let selected = self.preset == pr;
+                                if chip(ui, p, pr.label(), selected).clicked() {
+                                    self.preset = pr;
+                                }
+                            }
+                        });
+                    });
+
+                    section_card(ui, p, Some("Fluent SVG Icon Style (784+ Icons)"), |ui| {
+                        ui.horizontal(|ui| {
+                            let mut style_idx = match self.icon_style {
+                                IconStyle::Duotone => 0,
+                                IconStyle::Mono => 1,
+                            };
+                            if segmented_pill(
+                                ui,
+                                p,
+                                "modernui_icon_style",
+                                &["Fluent Duotone", "Monochrome"],
+                                &mut style_idx,
+                            ) {
+                                self.icon_style = if style_idx == 0 {
+                                    IconStyle::Duotone
+                                } else {
+                                    IconStyle::Mono
+                                };
+                                set_icon_style(self.icon_style);
+                            }
+                            ui.add_space(12.0);
+                            for ic in [
+                                Icon::Play,
+                                Icon::Download,
+                                Icon::ExternalLink,
+                                Icon::Cpu,
+                                Icon::Terminal,
+                                Icon::Settings,
+                                Icon::Package,
+                            ] {
+                                icons::widget(ui, ic, 18.0, p.fg, p.primary);
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                if self.settings_tab == 2 {
+                    // Tab 3: Standardized Settings & Dependency Manager
+                    self.deps_mgr.ensure_inspected();
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy_updating, |ui| {
+                            if modern_button(
+                                ui,
+                                p,
+                                if busy_updating {
+                                    "Updating..."
+                                } else {
+                                    "Update All Dependencies & Libraries"
+                                },
+                                Role::Primary,
+                                ButtonVariant::Filled,
+                                Some(Icon::Download),
+                            )
+                            .clicked()
+                            {
+                                self.deps_mgr.start_update(vec!["all".to_string()]);
+                            }
+                            if modern_button(
+                                ui,
+                                p,
+                                "Refresh Versions",
+                                Role::Secondary,
+                                ButtonVariant::Outline,
+                                Some(Icon::Refresh),
+                            )
+                            .clicked()
+                            {
+                                self.deps_mgr.refresh_now();
+                                self.toasts.push(
+                                    "Versions Refreshed",
+                                    "Re-inspected installed libraries and tools.",
+                                    Role::Info,
+                                    now,
+                                );
+                            }
+                        });
+                    });
+
+                    let comps = self.deps_mgr.components.clone();
+                    let mut single_update: Option<String> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("deps_cards_scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for row in comps.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for c in row {
+                                        let st_role = match c.status {
+                                            DepStatus::Ready | DepStatus::Updated | DepStatus::UpToDate => Role::Success,
+                                            DepStatus::Updating | DepStatus::Queued => Role::Info,
+                                            DepStatus::Missing | DepStatus::Warning => Role::Warning,
+                                            DepStatus::Error => Role::Danger,
+                                        };
+                                        Frame::new()
+                                            .fill(p.surface_alt)
+                                            .stroke(Stroke::new(1.0, p.border))
+                                            .corner_radius(CornerRadius::same(p.radius_md))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                ui.set_width(296.0);
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        icons::widget(ui, Icon::Package, 14.0, p.fg, p.primary);
+                                                        ui.label(
+                                                            RichText::new(&c.name)
+                                                                .strong()
+                                                                .size(12.5)
+                                                                .color(p.fg),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                let lbl = c.status.badge();
+                                                                let (br, _) = ui.allocate_exact_size(
+                                                                    vec2((lbl.len() as f32 * 6.2 + 12.0).max(56.0), 18.0),
+                                                                    Sense::hover(),
+                                                                );
+                                                                ui.painter().rect_filled(
+                                                                    br,
+                                                                    CornerRadius::same(4),
+                                                                    p.role_subtle_bg(st_role),
+                                                                );
+                                                                ui.painter().text(
+                                                                    br.center(),
+                                                                    Align2::CENTER_CENTER,
+                                                                    lbl,
+                                                                    FontId::proportional(9.5),
+                                                                    p.role_color(st_role),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(&c.version)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(p.primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(truncate_text(&c.install_path, 44))
+                                                            .size(10.5)
+                                                            .color(p.fg_subtle),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&c.detail)
+                                                            .size(10.5)
+                                                            .color(p.fg_muted),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(truncate_text(&c.note, 34))
+                                                                .size(10.0)
+                                                                .color(p.fg_subtle),
+                                                        );
+                                                        if c.can_update {
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    ui.add_enabled_ui(!busy_updating, |ui| {
+                                                                        if modern_button(
+                                                                            ui,
+                                                                            p,
+                                                                            "Update",
+                                                                            Role::Info,
+                                                                            ButtonVariant::Outline,
+                                                                            Some(Icon::Refresh),
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            single_update = Some(c.id.clone());
+                                                                        }
+                                                                    });
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            });
+                                    }
+                                });
+                            }
+                        });
+
+                    if let Some(target) = single_update {
+                        self.deps_mgr.start_update(vec![target]);
+                    }
+
+                    section_card(ui, p, Some("Live Update Output Log"), |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("deps_update_log_scroll")
+                            .max_height(110.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let txt = if self.deps_mgr.log_lines.is_empty() {
+                                    "Click Update All Dependencies & Libraries (or an individual Update button) to update ModernUI & Cargo crates.\nOffline fallback script: scripts/update_deps.ps1"
+                                        .to_string()
+                                } else {
+                                    self.deps_mgr.log_lines.join("\n")
+                                };
+                                ui.label(
+                                    RichText::new(txt)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(p.fg_muted),
+                                );
+                            });
+                    });
+                    return;
+                }
+
+                // Tab 1: Vault Folders (existing vault & protection folder settings)
+                egui::ScrollArea::vertical()
+                    .id_salt("vault_folders_tab_scroll")
+                    .max_height((screen_r.height() - 190.0).clamp(320.0, 560.0))
+                    .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(
                     RichText::new(
-                        "Configure where your classic 48K / 128K (.tzx) vault and ZX Spectrum Next (.nex) games live. \
-                         Changes are saved automatically and rescanned in the background.",
+                        "Configure where your ZX Spectrum 48K/128K/TC2048 (.tzx, .tap, .pzx, .csw, .blk, .z80, .sna, .szx, .sp, .slt, .rom/.if2, .dsk, .mgt/.img, .mdr, .trd/.scl, .opd, .wdr, .zip) and ZX Spectrum Next (.nex) games live. \
+                         Non-game folders (Manuals, Maps, Adverts, Newsletters, MP3, PC Disks, PDFs, etc.) are automatically ignored.",
                     )
                     .size(12.5)
                     .color(p.fg_muted),
                 );
 
-                // 48K / 128K TZX Vault folder
-                section_card(ui, p, Some("ZX Spectrum 48K / 128K Folder (.tzx)"), |ui| {
+                // Storage Mode: Keep in original storage (pointer only) vs Copy to Speccy Library
+                section_card(ui, p, Some("Library Storage Mode"), |ui| {
+                    ui.spacing_mut().item_spacing.y = 7.0;
+                    let default_lib = resolve_default_library_dir().to_string_lossy().to_string();
+                    ui.horizontal(|ui| {
+                        fluent_switch(
+                            ui,
+                            p,
+                            "Copy games to Speccy Library",
+                            &mut self.edit_copy_to_library,
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (badge_txt, badge_role, badge_icon) = if self.edit_copy_to_library {
+                                ("Copy to Library", Role::Success, Icon::Copy)
+                            } else {
+                                ("Pointer Only (Original Storage)", Role::Info, Icon::Link)
+                            };
+                            Frame::new()
+                                .fill(p.role_subtle_bg(badge_role))
+                                .stroke(Stroke::new(1.0, p.role_color(badge_role).gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let col = p.role_color(badge_role);
+                                        icons::widget(ui, badge_icon, 13.0, col, col);
+                                        ui.label(
+                                            RichText::new(badge_txt)
+                                                .strong()
+                                                .size(11.0)
+                                                .color(col),
+                                        );
+                                    });
+                                });
+                        });
+                    });
+                    ui.label(
+                        RichText::new(if self.edit_copy_to_library {
+                            "Copies playable 48K / 128K / TC2048 / Next games from your source folders below into the Library folder (skipping Manuals, Maps, Adverts, PDFs, etc.). Your original files stay untouched."
+                        } else {
+                            "Keeps games in their original storage folders — Speccy only stores pointers to them without duplicating any files."
+                        })
+                        .size(11.5)
+                        .color(p.fg_muted),
+                    );
+
+                    if self.edit_copy_to_library {
+                        let lib_effective = {
+                            let t = self.edit_library_path.trim();
+                            if t.is_empty() {
+                                default_lib.clone()
+                            } else {
+                                t.to_string()
+                            }
+                        };
+                        let lib_exists = Path::new(&lib_effective).is_dir();
+                        ui.horizontal(|ui| {
+                            let input_w = (ui.available_width() - 104.0).max(160.0);
+                            Frame::new()
+                                .fill(p.input_bg)
+                                .stroke(Stroke::new(1.0, p.input_border))
+                                .corner_radius(CornerRadius::same(p.radius_sm))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_library_path)
+                                            .desired_width(input_w - 16.0)
+                                            .hint_text(&default_lib)
+                                            .frame(Frame::NONE),
+                                    );
+                                });
+                            if modern_button(
+                                ui,
+                                p,
+                                "Browse",
+                                Role::Primary,
+                                ButtonVariant::Outline,
+                                Some(Icon::FolderOpen),
+                            )
+                            .clicked()
+                            {
+                                if let Some(chosen) = pick_folder_dialog(
+                                    "Select Speccy Library Folder",
+                                    &lib_effective,
+                                ) {
+                                    self.edit_library_path = chosen;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if lib_exists {
+                                    "Library folder ready (Classic/ and Next/ subfolders synced on Save & Rescan)"
+                                } else {
+                                    "Folder will be created automatically on Save & Rescan"
+                                })
+                                .size(11.5)
+                                .color(if lib_exists { p.success } else { p.info }),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if modern_button(
+                                    ui,
+                                    p,
+                                    "Reset Default",
+                                    Role::Secondary,
+                                    ButtonVariant::Ghost,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    self.edit_library_path = default_lib.clone();
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!("Default library location if enabled: {default_lib}"))
+                                .size(11.0)
+                                .color(p.fg_subtle),
+                        );
+                    }
+                });
+
+                // 48K / 128K / TC2048 Vault folder
+                section_card(ui, p, Some("Source: ZX Spectrum 48K / 128K / TC2048 Folder (Tapes, Disks, ROMs, Snapshots, ZIP)"), |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let tzx_ok = Path::new(self.edit_tzx_vault_path.trim()).is_dir();
-                    Frame::new()
-                        .fill(p.input_bg)
-                        .stroke(Stroke::new(1.0, p.input_border))
-                        .corner_radius(CornerRadius::same(p.radius_sm))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_tzx_vault_path)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(DEFAULT_VAULT_ROOT)
-                                    .frame(Frame::NONE),
-                            );
-                        });
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 104.0).max(160.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.input_border))
+                            .corner_radius(CornerRadius::same(p.radius_sm))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_tzx_vault_path)
+                                        .desired_width(input_w - 16.0)
+                                        .hint_text(DEFAULT_VAULT_ROOT)
+                                        .frame(Frame::NONE),
+                                );
+                            });
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Primary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_folder_dialog(
+                                "Select ZX Spectrum Games Folder",
+                                &self.edit_tzx_vault_path,
+                            ) {
+                                self.edit_tzx_vault_path = chosen;
+                            }
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(if tzx_ok {
                                 "Folder found"
                             } else {
-                                "Folder not found yet — choose your .tzx games folder"
+                                "Folder not found yet — choose your games folder"
                             })
                             .size(11.5)
                             .color(if tzx_ok { p.success } else { p.warning }),
@@ -5623,19 +6893,39 @@ impl SpeccyApp {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     let next_trim = self.edit_next_vault_path.trim();
                     let next_ok = !next_trim.is_empty() && Path::new(next_trim).is_dir();
-                    Frame::new()
-                        .fill(p.input_bg)
-                        .stroke(Stroke::new(1.0, p.input_border))
-                        .corner_radius(CornerRadius::same(p.radius_sm))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_next_vault_path)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(DEFAULT_NEXT_ROOT)
-                                    .frame(Frame::NONE),
-                            );
-                        });
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 104.0).max(160.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.input_border))
+                            .corner_radius(CornerRadius::same(p.radius_sm))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_next_vault_path)
+                                        .desired_width(input_w - 16.0)
+                                        .hint_text(DEFAULT_NEXT_ROOT)
+                                        .frame(Frame::NONE),
+                                );
+                            });
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Primary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_folder_dialog(
+                                "Select ZX Spectrum Next Folder",
+                                &self.edit_next_vault_path,
+                            ) {
+                                self.edit_next_vault_path = chosen;
+                            }
+                        }
+                    });
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(if next_ok {
@@ -5675,23 +6965,43 @@ impl SpeccyApp {
                     let kb_ready = dir_has_key_bindings(&kb_dir);
                     let kb_installing = self.key_bindings.installing.load(Ordering::Relaxed);
                     let kb_count = self.key_bindings.installed_files.load(Ordering::Relaxed);
-                    Frame::new()
-                        .fill(p.input_bg)
-                        .stroke(Stroke::new(1.0, p.input_border))
-                        .corner_radius(CornerRadius::same(p.radius_sm))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_key_bindings_path)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(
-                                        resolve_default_key_bindings_dir()
-                                            .to_string_lossy()
-                                            .to_string(),
-                                    )
-                                    .frame(Frame::NONE),
-                            );
-                        });
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 104.0).max(160.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.input_border))
+                            .corner_radius(CornerRadius::same(p.radius_sm))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_key_bindings_path)
+                                        .desired_width(input_w - 16.0)
+                                        .hint_text(
+                                            resolve_default_key_bindings_dir()
+                                                .to_string_lossy()
+                                                .to_string(),
+                                        )
+                                        .frame(Frame::NONE),
+                                );
+                            });
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Primary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_folder_dialog(
+                                "Select Key Bindings Folder",
+                                &self.edit_key_bindings_path,
+                            ) {
+                                self.edit_key_bindings_path = chosen;
+                            }
+                        }
+                    });
                     ui.horizontal(|ui| {
                         let (kb_msg, kb_col) = if kb_installing {
                             (
@@ -5747,23 +7057,43 @@ impl SpeccyApp {
                     let cs_ready = dir_has_code_sheets(&cs_dir);
                     let cs_installing = self.code_sheets.installing.load(Ordering::Relaxed);
                     let cs_count = self.code_sheets.installed_files.load(Ordering::Relaxed);
-                    Frame::new()
-                        .fill(p.input_bg)
-                        .stroke(Stroke::new(1.0, p.input_border))
-                        .corner_radius(CornerRadius::same(p.radius_sm))
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_code_sheets_path)
-                                    .desired_width(ui.available_width())
-                                    .hint_text(
-                                        resolve_default_code_sheets_dir()
-                                            .to_string_lossy()
-                                            .to_string(),
-                                    )
-                                    .frame(Frame::NONE),
-                            );
-                        });
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 104.0).max(160.0);
+                        Frame::new()
+                            .fill(p.input_bg)
+                            .stroke(Stroke::new(1.0, p.input_border))
+                            .corner_radius(CornerRadius::same(p.radius_sm))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_code_sheets_path)
+                                        .desired_width(input_w - 16.0)
+                                        .hint_text(
+                                            resolve_default_code_sheets_dir()
+                                                .to_string_lossy()
+                                                .to_string(),
+                                        )
+                                        .frame(Frame::NONE),
+                                );
+                            });
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Primary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_folder_dialog(
+                                "Select Code Sheets Folder",
+                                &self.edit_code_sheets_path,
+                            ) {
+                                self.edit_code_sheets_path = chosen;
+                            }
+                        }
+                    });
                     ui.horizontal(|ui| {
                         let (cs_msg, cs_col) = if cs_installing {
                             (
@@ -5809,6 +7139,7 @@ impl SpeccyApp {
                         });
                     });
                 });
+                    });
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -5855,6 +7186,13 @@ impl SpeccyApp {
         if save_and_rescan {
             self.tzx_vault_path = self.edit_tzx_vault_path.trim().to_string();
             self.next_vault_path = self.edit_next_vault_path.trim().to_string();
+            self.copy_to_library = self.edit_copy_to_library;
+            let new_lib = self.edit_library_path.trim().to_string();
+            self.library_path = if new_lib.is_empty() {
+                resolve_default_library_dir().to_string_lossy().to_string()
+            } else {
+                new_lib
+            };
             let new_kb_path = self.edit_key_bindings_path.trim().to_string();
             let kb_changed = !new_kb_path.eq_ignore_ascii_case(&self.key_bindings_path);
             self.key_bindings_path = if new_kb_path.is_empty() {
@@ -5905,25 +7243,1093 @@ impl SpeccyApp {
                 }
             }
             self.vault_folders_modal = false;
-            self.saved_house_name_pending = self
-                .catalog
-                .houses
-                .get(self.selected_house)
-                .map(|h| h.name.clone());
-            self.async_vault_scan = Some(spawn_async_vault_scan(
-                self.tzx_vault_path.clone(),
-                self.next_vault_path.clone(),
-                false,
-            ));
+            self.start_vault_rescan(false);
             self.toasts.push(
                 "Vault Folders Updated",
-                "Saved folder settings and rescanning library…",
+                if self.copy_to_library {
+                    format!(
+                        "Saved settings — copying playable games to {} and rescanning…",
+                        self.library_path
+                    )
+                } else {
+                    "Saved folder settings (pointer mode) and rescanning library…".to_string()
+                },
                 Role::Success,
                 now,
             );
         } else if close_modal {
             self.vault_folders_modal = false;
         }
+    }
+
+    /// Renders the "New This Week" library tab fed by the live ZXInfo API (with disk cache,
+    /// platform details, one-click download to vault, and direct Spectrum Computing links).
+    fn render_new_this_week(&mut self, ui: &mut egui::Ui, p: &ThemePalette, now: f64) {
+        if !self.zxinfo_auto_fetched && self.zxinfo_feed.cache.is_stale() {
+            self.zxinfo_auto_fetched = true;
+            self.zxinfo_feed.trigger_refresh();
+        }
+
+        let q_lower = self.search_query.trim().to_lowercase();
+        let mut launch_local: Option<(usize, usize)> = None;
+        let mut launch_downloaded: Option<(std::path::PathBuf, String, Option<MachineModel>)> =
+            None;
+        let mut start_dl: Option<crate::zxinfo::ZxInfoRelease> = None;
+        let mut start_dl_all: Option<Vec<crate::zxinfo::ZxInfoRelease>> = None;
+        let mut open_url_req: Option<(String, String)> = None;
+
+        // Precompute local vault index + filtered list so the header "Download All (N)" button knows the exact count!
+        let local_by_norm: HashMap<String, usize> = self
+            .catalog
+            .games
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (normalize_title_key(&g.title), i))
+            .collect();
+
+        let raw_list: Vec<_> = if self.zxinfo_feed.show_all_latest {
+            self.zxinfo_feed.cache.items.iter().cloned().collect()
+        } else {
+            self.zxinfo_feed
+                .cache
+                .this_week_items()
+                .into_iter()
+                .cloned()
+                .collect()
+        };
+
+        let pf = self.zxinfo_feed.platform_filter;
+        let filtered: Vec<_> = raw_list
+            .into_iter()
+            .filter(|item| {
+                let plat_ok = match pf {
+                    1 => item.speccy_supported,
+                    2 => item.platform_badge.contains("48K"),
+                    3 => item.platform_badge.contains("128K"),
+                    4 => item.platform_badge == "TC2048",
+                    5 => item.platform_badge == "Next",
+                    6 => item.can_direct_download(),
+                    _ => true,
+                };
+                if !plat_ok {
+                    return false;
+                }
+                if q_lower.is_empty() {
+                    return true;
+                }
+                item.title.to_lowercase().contains(&q_lower)
+                    || item.publisher.to_lowercase().contains(&q_lower)
+                    || item.machine_type.to_lowercase().contains(&q_lower)
+                    || item.platform_label.to_lowercase().contains(&q_lower)
+                    || item.genre.to_lowercase().contains(&q_lower)
+            })
+            .collect();
+
+        let downloadable_now: Vec<crate::zxinfo::ZxInfoRelease> = filtered
+            .iter()
+            .filter(|item| {
+                if !item.can_direct_download() {
+                    return false;
+                }
+                let norm = normalize_title_key(&item.title);
+                if local_by_norm.contains_key(&norm) {
+                    return false;
+                }
+                !matches!(
+                    self.zxinfo_feed.downloads.get(&item.id),
+                    Some(DownloadStatus::Downloading | DownloadStatus::Done { .. })
+                )
+            })
+            .cloned()
+            .collect();
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(16)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::widget(ui, Icon::Globe, 18.0, p.fg, p.primary);
+                    ui.label(
+                        RichText::new("New This Week · ZXInfo Feed")
+                            .strong()
+                            .size(16.0)
+                            .color(p.fg),
+                    );
+                    ui.add_space(10.0);
+                    let mut scope_idx = if self.zxinfo_feed.show_all_latest { 1 } else { 0 };
+                    if compact_segmented_pill(
+                        ui,
+                        p,
+                        "zxinfo_scope",
+                        &["This Week", "Latest 60"],
+                        &mut scope_idx,
+                        72.0,
+                    ) {
+                        self.zxinfo_feed.show_all_latest = scope_idx == 1;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn_lbl = if self.zxinfo_feed.loading {
+                            "Fetching…"
+                        } else {
+                            "Refresh"
+                        };
+                        if modern_button(
+                            ui,
+                            p,
+                            btn_lbl,
+                            Role::Secondary,
+                            ButtonVariant::Outline,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
+                            && !self.zxinfo_feed.loading
+                        {
+                            self.zxinfo_feed.trigger_refresh();
+                        }
+
+                        // One-click Download All button (ZXDB + free Itch.io games!)
+                        if self.zxinfo_feed.batch_active {
+                            let prog_lbl = format!(
+                                "Downloading {}/{}…",
+                                self.zxinfo_feed.batch_done, self.zxinfo_feed.batch_total
+                            );
+                            let _ = modern_button(
+                                ui,
+                                p,
+                                &prog_lbl,
+                                Role::Info,
+                                ButtonVariant::Filled,
+                                Some(Icon::CloudDownload),
+                            );
+                        } else {
+                            let dl_cnt = downloadable_now.len();
+                            let dl_all_lbl = if dl_cnt > 0 {
+                                format!("Download All ({dl_cnt})")
+                            } else {
+                                "Download All".to_string()
+                            };
+                            ui.add_enabled_ui(dl_cnt > 0, |ui| {
+                                if modern_button(
+                                    ui,
+                                    p,
+                                    &dl_all_lbl,
+                                    Role::Primary,
+                                    ButtonVariant::Filled,
+                                    Some(Icon::CloudDownload),
+                                )
+                                .on_hover_text(
+                                    "Download all available free games (Spectrum Computing + Itch.io) into your vault folders",
+                                )
+                                .clicked()
+                                {
+                                    start_dl_all = Some(downloadable_now.clone());
+                                }
+                            });
+                        }
+
+                        ui.add_space(6.0);
+                        let cache_info = if self.zxinfo_feed.cache.fetched_at_unix > 0 {
+                            format!(
+                                "{} cached titles · api.zxinfo.dk",
+                                self.zxinfo_feed.cache.items.len()
+                            )
+                        } else {
+                            "Connecting to api.zxinfo.dk…".to_string()
+                        };
+                        ui.label(RichText::new(cache_info).size(11.5).color(p.fg_muted));
+                    });
+                });
+
+                if self.zxinfo_feed.batch_active && self.zxinfo_feed.batch_total > 0 {
+                    ui.add_space(6.0);
+                    let frac = self.zxinfo_feed.batch_done as f32
+                        / self.zxinfo_feed.batch_total.max(1) as f32;
+                    progress_bar(ui, p, frac, Role::Primary, true);
+                }
+                ui.add_space(8.0);
+
+                // Platform filter chips
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    icons::widget(ui, Icon::Cpu, 14.0, p.fg_muted, p.primary);
+                    ui.label(RichText::new("Platform:").size(11.5).color(p.fg_muted));
+                    for (idx, lbl) in [
+                        (0, "All Platforms"),
+                        (1, "Playable in Speccy"),
+                        (2, "48K"),
+                        (3, "128K"),
+                        (4, "TC2048"),
+                        (5, "Next"),
+                        (6, "Free Download"),
+                    ] {
+                        if chip(ui, p, lbl, self.zxinfo_feed.platform_filter == idx).clicked() {
+                            self.zxinfo_feed.platform_filter = idx;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                if let Some(ref err) = self.zxinfo_feed.last_error {
+                    Frame::new()
+                        .fill(p.role_subtle_bg(Role::Warning))
+                        .stroke(Stroke::new(1.0, p.warning.gamma_multiply(0.6)))
+                        .corner_radius(CornerRadius::same(p.radius_sm))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                icons::widget(ui, Icon::Warning, 15.0, p.warning, p.warning);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Could not refresh ZXInfo right now ({err}) — showing cached results."
+                                    ))
+                                    .size(11.5)
+                                    .color(p.fg),
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if filtered.is_empty() {
+                    let msg = if self.zxinfo_feed.loading {
+                        "Fetching latest ZX Spectrum releases from ZXInfo API…"
+                    } else if !q_lower.is_empty() || pf != 0 {
+                        "No recent releases match the active search or platform filter."
+                    } else {
+                        "No cached releases yet — click Refresh to fetch from api.zxinfo.dk."
+                    };
+                    section_card(ui, p, Some("ZXInfo Weekly Releases"), |ui| {
+                        ui.label(RichText::new(msg).size(12.5).color(p.fg_muted));
+                    });
+                    return;
+                }
+
+                let avail_w = ui.available_width();
+                let cols = ((avail_w / 400.0).floor() as usize).clamp(1, 3);
+                let gap = 12.0;
+                let card_w =
+                    ((avail_w - gap * (cols as f32 - 1.0) - 10.0) / cols as f32).max(310.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("zxinfo_new_week_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = gap;
+                        for chunk in filtered.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for item in chunk {
+                                    ui.push_id(&item.id, |ui| {
+                                    let norm = normalize_title_key(&item.title);
+                                    let local_gidx = local_by_norm.get(&norm).copied();
+                                    let m_role = match item.platform_badge.as_str() {
+                                        "Next" => Role::Success,
+                                        "TC2048" => Role::Warning,
+                                        "128K" | "48K/128K" => Role::Primary,
+                                        "48K" | "16K/48K" | "Spectrum" => Role::Info,
+                                        _ => Role::Secondary,
+                                    };
+                                    let dl_state = self.zxinfo_feed.downloads.get(&item.id).cloned();
+                                    let primary_dl = item.primary_download().cloned();
+
+                                    Frame::new()
+                                        .fill(p.surface)
+                                        .stroke(Stroke::new(1.0, p.border))
+                                        .corner_radius(CornerRadius::same(p.radius_md))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width((card_w - 24.0).max(280.0));
+                                            ui.set_min_height(138.0);
+                                            ui.vertical(|ui| {
+                                                // Title + release date
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(truncate_text(&item.title, 30))
+                                                            .strong()
+                                                            .size(14.0)
+                                                            .color(p.fg),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new(&item.release_date_label)
+                                                                    .size(11.0)
+                                                                    .color(p.fg_subtle),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(4.0);
+
+                                                // Explicit Platform Info Row with Fluent Duotone CPU icon
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let plat_icon = if item.platform_badge == "Next" {
+                                                        Icon::Monitor
+                                                    } else {
+                                                        Icon::Cpu
+                                                    };
+                                                    icons::widget(
+                                                        ui,
+                                                        plat_icon,
+                                                        14.0,
+                                                        p.role_color(m_role),
+                                                        p.role_color(m_role),
+                                                    );
+                                                    let badge_txt = if item.platform_badge.is_empty() {
+                                                        "Spectrum"
+                                                    } else {
+                                                        item.platform_badge.as_str()
+                                                    };
+                                                    let (mr, _) = ui.allocate_exact_size(
+                                                        vec2(
+                                                            (badge_txt.len() as f32 * 6.5 + 14.0)
+                                                                .clamp(44.0, 96.0),
+                                                            18.0,
+                                                        ),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        mr,
+                                                        CornerRadius::same(4),
+                                                        p.role_subtle_bg(m_role),
+                                                    );
+                                                    ui.painter().text(
+                                                        mr.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        badge_txt,
+                                                        FontId::proportional(10.5),
+                                                        p.role_color(m_role),
+                                                    );
+                                                    let plat_full = if item.platform_label.is_empty() {
+                                                        item.machine_type.as_str()
+                                                    } else {
+                                                        item.platform_label.as_str()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(truncate_text(plat_full, 30))
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(p.fg),
+                                                    );
+                                                });
+
+                                                // Compatibility + Genre + Publisher/Authors
+                                                ui.add_space(3.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    let compat_lbl = if item.speccy_supported {
+                                                        "Playable in Speccy"
+                                                    } else {
+                                                        "External platform"
+                                                    };
+                                                    let compat_col = if item.speccy_supported {
+                                                        p.success
+                                                    } else {
+                                                        p.fg_subtle
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{compat_lbl} · {}",
+                                                            truncate_text(&item.genre, 26)
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(compat_col),
+                                                    );
+                                                });
+                                                let by_line = if item.authors.is_empty() {
+                                                    item.publisher.clone()
+                                                } else {
+                                                    format!(
+                                                        "{} · {}",
+                                                        item.publisher,
+                                                        item.authors.join(", ")
+                                                    )
+                                                };
+                                                ui.label(
+                                                    RichText::new(truncate_text(&by_line, 48))
+                                                        .size(11.0)
+                                                        .color(p.fg_muted),
+                                                );
+
+                                                ui.add_space(8.0);
+                                                // Action row: Download / Play + Spectrum Computing + ZXInfo (all ModernUI icons!)
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+
+                                                    if let Some(DownloadStatus::Paid {
+                                                        ref price_label,
+                                                        ref buy_url,
+                                                    }) = dl_state
+                                                    {
+                                                        let buy_lbl = match price_label {
+                                                            Some(pr) => format!("Buy ({pr})"),
+                                                            None => "Buy".to_string(),
+                                                        };
+                                                        if modern_button(
+                                                            ui,
+                                                            p,
+                                                            &buy_lbl,
+                                                            Role::Warning,
+                                                            ButtonVariant::Filled,
+                                                            Some(Icon::ExternalLink),
+                                                        )
+                                                        .on_hover_text(format!("Paid release — open {buy_url}"))
+                                                        .clicked()
+                                                        {
+                                                            open_url_req = Some((item.title.clone(), buy_url.clone()));
+                                                        }
+                                                    } else if let Some(DownloadStatus::Done { ref saved_paths }) = dl_state {
+                                                        if let Some(first_path) = saved_paths.first() {
+                                                            if modern_button(
+                                                                ui,
+                                                                p,
+                                                                "Play",
+                                                                Role::Success,
+                                                                ButtonVariant::Filled,
+                                                                Some(Icon::Play),
+                                                            )
+                                                            .on_hover_text(format!("Launch {}", first_path.display()))
+                                                            .clicked()
+                                                            {
+                                                                launch_downloaded = Some((
+                                                                    first_path.clone(),
+                                                                    item.title.clone(),
+                                                                    item.target_model,
+                                                                ));
+                                                            }
+                                                        }
+                                                    } else if let Some(gi) = local_gidx {
+                                                        if modern_button(
+                                                            ui,
+                                                            p,
+                                                            "Play Local",
+                                                            Role::Success,
+                                                            ButtonVariant::Filled,
+                                                            Some(Icon::Play),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            launch_local = Some((gi, 0));
+                                                        }
+                                                    } else if matches!(dl_state, Some(DownloadStatus::Downloading)) {
+                                                        let _ = modern_button(
+                                                            ui,
+                                                            p,
+                                                            "Downloading…",
+                                                            Role::Info,
+                                                            ButtonVariant::Outline,
+                                                            Some(Icon::Clock),
+                                                        );
+                                                    } else if let Some(ref dl) = primary_dl {
+                                                        let dl_lbl = format!("Download {}", dl.format_tag);
+                                                        if modern_button(
+                                                            ui,
+                                                            p,
+                                                            &dl_lbl,
+                                                            Role::Primary,
+                                                            ButtonVariant::Filled,
+                                                            Some(Icon::Download),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Download {} ({}) directly into your vault",
+                                                            dl.file_name, dl.format_label
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            start_dl = Some(item.clone());
+                                                        }
+                                                    } else if item.is_free_itch_downloadable() {
+                                                        if modern_button(
+                                                            ui,
+                                                            p,
+                                                            "Download (Itch.io)",
+                                                            Role::Primary,
+                                                            ButtonVariant::Filled,
+                                                            Some(Icon::Download),
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Download directly from {} into your vault",
+                                                            item.external_download_url.as_deref().unwrap_or("itch.io")
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            start_dl = Some(item.clone());
+                                                        }
+                                                    } else {
+                                                        let (get_lbl, get_url, get_tip) =
+                                                            if let Some(ref ext_url) =
+                                                                item.external_download_url
+                                                            {
+                                                                let site = item
+                                                                    .external_download_site
+                                                                    .as_deref()
+                                                                    .unwrap_or("Site");
+                                                                let lbl = if let Some(ref price) = item.price_label {
+                                                                    format!("Buy ({price})")
+                                                                } else if site.len() <= 10 {
+                                                                    format!("Get on {site}")
+                                                                } else {
+                                                                    "Get Game".to_string()
+                                                                };
+                                                                (
+                                                                    lbl,
+                                                                    ext_url.clone(),
+                                                                    format!("Open {site}: {ext_url}"),
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "Get Game".to_string(),
+                                                                    item.spectrum_computing_url.clone(),
+                                                                    format!(
+                                                                        "{} — open Spectrum Computing: {}",
+                                                                        item.availability,
+                                                                        item.spectrum_computing_url
+                                                                    ),
+                                                                )
+                                                            };
+                                                        if modern_button(
+                                                            ui,
+                                                            p,
+                                                            &get_lbl,
+                                                            if item.is_paid { Role::Warning } else { Role::Info },
+                                                            ButtonVariant::Filled,
+                                                            Some(Icon::ExternalLink),
+                                                        )
+                                                        .on_hover_text(get_tip)
+                                                        .clicked()
+                                                        {
+                                                            open_url_req = Some((item.title.clone(), get_url));
+                                                        }
+                                                    }
+
+                                                    if modern_button(
+                                                        ui,
+                                                        p,
+                                                        "Spectrum Computing",
+                                                        Role::Secondary,
+                                                        ButtonVariant::Outline,
+                                                        Some(Icon::ExternalLink),
+                                                    )
+                                                    .on_hover_text(&item.spectrum_computing_url)
+                                                    .clicked()
+                                                    {
+                                                        open_url_req = Some((
+                                                            format!("{} (Spectrum Computing)", item.title),
+                                                            item.spectrum_computing_url.clone(),
+                                                        ));
+                                                    }
+
+                                                    if modern_button(
+                                                        ui,
+                                                        p,
+                                                        "ZXInfo",
+                                                        Role::Secondary,
+                                                        ButtonVariant::Ghost,
+                                                        Some(Icon::Globe),
+                                                    )
+                                                    .on_hover_text(&item.zxinfo_url)
+                                                    .clicked()
+                                                    {
+                                                        open_url_req = Some((
+                                                            format!("{} (ZXInfo)", item.title),
+                                                            item.zxinfo_url.clone(),
+                                                        ));
+                                                    }
+                                                });
+
+                                                if let Some(DownloadStatus::Failed(ref err)) = dl_state {
+                                                    ui.add_space(3.0);
+                                                    ui.label(
+                                                        RichText::new(format!("Download failed: {}", truncate_text(err, 48)))
+                                                            .size(10.5)
+                                                            .color(p.danger),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                }
+                            });
+                        }
+                    });
+            });
+
+        if let Some((label, url)) = open_url_req {
+            match open_external_url(&url) {
+                Ok(()) => {
+                    self.toasts.push(
+                        format!("Opening {label}"),
+                        url,
+                        Role::Info,
+                        now,
+                    );
+                }
+                Err(e) => {
+                    self.toasts.push("Could Not Open Browser", e, Role::Danger, now);
+                }
+            }
+        } else if let Some(list) = start_dl_all {
+            let (dl_tzx, dl_next) = self.effective_roots();
+            let queued = self
+                .zxinfo_feed
+                .start_download_all(list, &dl_tzx, &dl_next);
+            if queued > 0 {
+                self.toasts.push(
+                    format!("Downloading {queued} Games"),
+                    "Fetching available free games from Spectrum Computing & Itch.io into your library…",
+                    Role::Info,
+                    now,
+                );
+            }
+        } else if let Some(rel) = start_dl {
+            let (dl_tzx, dl_next) = self.effective_roots();
+            let src_name = if rel.primary_download().is_some() {
+                "Spectrum Computing"
+            } else {
+                "Itch.io"
+            };
+            self.zxinfo_feed
+                .start_download_release(&rel, &dl_tzx, &dl_next);
+            self.toasts.push(
+                format!("Downloading {}", rel.title),
+                format!("Fetching game files from {src_name} into your library…"),
+                Role::Info,
+                now,
+            );
+        } else if let Some((path, title, model)) = launch_downloaded {
+            self.launch_downloaded_file(&path, &title, model, now);
+        } else if let Some((gi, ei)) = launch_local {
+            self.launch_game(gi, ei, None, now);
+        }
+    }
+
+    /// Live interactive jnext player for hot-loaded `.nex` builds from the Next Developer Loop.
+    fn render_next_dev_player(&mut self, ui: &mut egui::Ui, p: &ThemePalette, now: f64) {
+        let ctx = ui.ctx().clone();
+        let (esc, f2, f3, f4, f9) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::F2),
+                i.key_pressed(Key::F3),
+                i.key_pressed(Key::F4),
+                i.key_pressed(Key::F9),
+            )
+        });
+        if esc && !self.next_dev_modal {
+            self.return_to_library(&ctx);
+            return;
+        }
+        if f2 {
+            self.crt_scanlines = !self.crt_scanlines;
+        }
+        if f3 {
+            self.set_audio_muted(!self.user_audio_muted);
+        }
+        if f4 {
+            if let Some(ref pth) = self.next_dev_active_path.clone() {
+                self.hot_load_next_dev_nex(
+                    pth,
+                    self.next_dev_loop.build_count,
+                    self.next_dev_loop.last_duration_ms,
+                    now,
+                );
+            }
+        }
+        if f9 {
+            self.paused = !self.paused;
+        }
+
+        let elapsed = self.last_tick.elapsed().as_secs_f64().min(0.08);
+        self.last_tick = Instant::now();
+        let frame_step = 1.0 / 50.0;
+        if !self.paused {
+            if let Some(ref mut nvm) = self.next_vm {
+                if self.next_dev_modal || self.vault_folders_modal {
+                    nvm.clear_inputs();
+                } else {
+                    map_egui_inputs_next(&ctx, nvm, None, self.arrow_qaop);
+                }
+                self.accum_time += elapsed;
+                let mut steps = 0;
+                while self.accum_time >= frame_step && steps < 3 {
+                    nvm.run_frame(true);
+                    self.audio.push_samples(&nvm.audio_frame);
+                    self.accum_time -= frame_step;
+                    steps += 1;
+                    self.play_frames_since_boot += 1;
+                }
+            }
+        }
+        ctx.request_repaint();
+
+        if let Some(ref nvm) = self.next_vm {
+            let disp_img =
+                ColorImage::from_rgba_unmultiplied([nvm.fb_w, nvm.fb_h], &nvm.rgba_frame);
+            match self.display_tex.as_mut() {
+                Some(tex) => tex.set(disp_img, TextureOptions::NEAREST),
+                None => {
+                    self.display_tex =
+                        Some(ctx.load_texture("zx_live_display", disp_img, TextureOptions::NEAREST));
+                }
+            }
+        }
+
+        let nex_label = self
+            .next_dev_active_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "dev.nex".to_string());
+
+        egui::Panel::top("zx-next-dev-bar")
+            .frame(
+                Frame::new()
+                    .fill(p.surface_alt)
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .stroke(Stroke::new(1.0, p.divider)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if modern_button(
+                        ui,
+                        p,
+                        "Library",
+                        Role::Secondary,
+                        ButtonVariant::Outline,
+                        Some(Icon::ChevronLeft),
+                    )
+                    .clicked()
+                    {
+                        self.return_to_library(&ctx);
+                        return;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Next Dev Hot-Load · {nex_label} (Build #{})",
+                            self.next_dev_loop.build_count
+                        ))
+                        .strong()
+                        .size(14.0)
+                        .color(p.fg),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if modern_button(
+                            ui,
+                            p,
+                            "Rebuild & Hot-Load",
+                            Role::Success,
+                            ButtonVariant::Filled,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
+                        {
+                            self.next_dev_loop.trigger_build_now(self.next_dev_cfg.clone());
+                        }
+                        if modern_button(
+                            ui,
+                            p,
+                            if self.paused { "Resume" } else { "Pause" },
+                            if self.paused { Role::Warning } else { Role::Secondary },
+                            ButtonVariant::Outline,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.paused = !self.paused;
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::same(16)))
+            .show(ui, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                let avail = full_rect.size();
+                let aspect = 320.0 / 256.0;
+                let (dw, dh) = if avail.x / avail.y.max(1.0) > aspect {
+                    (avail.y * aspect, avail.y)
+                } else {
+                    (avail.x, avail.x / aspect)
+                };
+                let disp_rect =
+                    Rect::from_center_size(full_rect.center(), vec2(dw.max(64.0), dh.max(48.0)));
+                ui.painter().rect_filled(
+                    disp_rect.expand(6.0),
+                    CornerRadius::same(p.radius_md),
+                    p.surface,
+                );
+                if let Some(ref tex) = self.display_tex {
+                    ui.painter().image(
+                        tex.id(),
+                        disp_rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            });
+    }
+
+    /// Floating Next Developer Loop configuration & live build console window.
+    fn render_next_dev_window(&mut self, ctx: &egui::Context, p: &ThemePalette, now: f64) {
+        if !self.next_dev_modal {
+            return;
+        }
+        let mut open = self.next_dev_modal;
+        let watching = self.next_dev_loop.is_watching();
+        let (st_lbl, st_col) = match self.next_dev_loop.status {
+            NextDevStatus::Idle => ("Idle", p.fg_muted),
+            NextDevStatus::Watching => ("Watching folder…", p.info),
+            NextDevStatus::Building => ("Assembling…", p.warning),
+            NextDevStatus::Ok => ("Build OK · Hot-loaded", p.success),
+            NextDevStatus::Error => ("Build Failed", p.danger),
+        };
+
+        egui::Window::new("Next Developer Loop (Watch · Assemble · Hot-Load)")
+            .id(Id::unique("zx-next-dev-window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .default_height(460.0)
+            .frame(
+                Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.5, p.border_strong))
+                    .corner_radius(CornerRadius::same(p.radius_lg))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Status: {st_lbl}"))
+                            .strong()
+                            .size(12.5)
+                            .color(st_col),
+                    );
+                    if self.next_dev_loop.build_count > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "· Build #{} ({} ms)",
+                                self.next_dev_loop.build_count,
+                                self.next_dev_loop.last_duration_ms
+                            ))
+                            .size(11.5)
+                            .color(p.fg_muted),
+                        );
+                    }
+                });
+
+                section_card(ui, p, Some("Project & Assembler"), |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Project Folder:").size(11.5).color(p.fg_muted));
+                        let w = (ui.available_width() - 96.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.next_dev_cfg.project_dir)
+                                .hint_text(r"C:\dev\my-next-game")
+                                .desired_width(w),
+                        );
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Primary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_folder_dialog(
+                                "Select Next Project Folder",
+                                &self.next_dev_cfg.project_dir,
+                            ) {
+                                self.next_dev_cfg.project_dir = chosen;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Entry .asm:").size(11.5).color(p.fg_muted));
+                        let w = (ui.available_width() - 96.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.next_dev_cfg.entry_file)
+                                .hint_text("auto-detect (main.asm / src/main.asm)")
+                                .desired_width(w),
+                        );
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Secondary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_file_dialog(
+                                "Select Entry Assembly File",
+                                &self.next_dev_cfg.project_dir,
+                                "Z80 Assembly",
+                                &["asm", "s", "z80"],
+                            ) {
+                                self.next_dev_cfg.entry_file = chosen;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Output .nex:").size(11.5).color(p.fg_muted));
+                        let w = (ui.available_width() - 96.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.next_dev_cfg.output_nex)
+                                .hint_text("auto-detect newest .nex in project")
+                                .desired_width(w),
+                        );
+                        if modern_button(
+                            ui,
+                            p,
+                            "Browse",
+                            Role::Secondary,
+                            ButtonVariant::Outline,
+                            Some(Icon::FolderOpen),
+                        )
+                        .clicked()
+                        {
+                            if let Some(chosen) = pick_file_dialog(
+                                "Select Output .nex File",
+                                &self.next_dev_cfg.project_dir,
+                                "ZX Spectrum Next",
+                                &["nex"],
+                            ) {
+                                self.next_dev_cfg.output_nex = chosen;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Assembler:").size(11.5).color(p.fg_muted));
+                        egui::ComboBox::from_id_salt("next-dev-assembler")
+                            .selected_text(self.next_dev_cfg.assembler.label())
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for a in [
+                                    NextAssembler::Auto,
+                                    NextAssembler::SjAsmPlus,
+                                    NextAssembler::Asm198x,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.next_dev_cfg.assembler,
+                                        a,
+                                        a.label(),
+                                    );
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Binary Path:").size(11.5).color(p.fg_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.next_dev_cfg.assembler_path)
+                                .hint_text("optional override (defaults to PATH)")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Extra Flags:").size(11.5).color(p.fg_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.next_dev_cfg.extra_args)
+                                .hint_text("e.g. --zxnext=cspect -Iinclude")
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    if watching {
+                        if modern_button(
+                            ui,
+                            p,
+                            "Stop Watching",
+                            Role::Danger,
+                            ButtonVariant::Filled,
+                            Some(Icon::Close),
+                        )
+                        .clicked()
+                        {
+                            self.next_dev_loop.stop();
+                            self.toasts.push(
+                                "Next Dev Loop Stopped",
+                                "File watcher stopped.",
+                                Role::Info,
+                                now,
+                            );
+                        }
+                    } else if modern_button(
+                        ui,
+                        p,
+                        "Watch & Auto-Reload",
+                        Role::Success,
+                        ButtonVariant::Filled,
+                        Some(Icon::Sparkles),
+                    )
+                    .clicked()
+                    {
+                        match self.next_dev_loop.start_watching(self.next_dev_cfg.clone()) {
+                            Ok(()) => {
+                                self.next_dev_loop
+                                    .trigger_build_now(self.next_dev_cfg.clone());
+                                self.toasts.push(
+                                    "Next Dev Loop Active",
+                                    format!(
+                                        "Watching {} — save any .asm to rebuild & hot-load into jnext.",
+                                        self.next_dev_cfg.project_dir
+                                    ),
+                                    Role::Success,
+                                    now,
+                                );
+                            }
+                            Err(e) => {
+                                self.toasts
+                                    .push("Watcher Error", e, Role::Danger, now);
+                            }
+                        }
+                    }
+
+                    if modern_button(
+                        ui,
+                        p,
+                        "Build & Hot-Load Now",
+                        Role::Primary,
+                        ButtonVariant::Outline,
+                        Some(Icon::Refresh),
+                    )
+                    .clicked()
+                    {
+                        self.next_dev_loop
+                            .trigger_build_now(self.next_dev_cfg.clone());
+                    }
+                });
+
+                section_card(ui, p, Some("Build Output Log"), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("next_dev_log_scroll")
+                        .max_height(150.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let text = if self.next_dev_loop.log_lines.is_empty() {
+                                "Configure a Next project folder containing .asm source files, then click Watch & Auto-Reload."
+                            } else {
+                                self.next_dev_loop.log_lines.as_str()
+                            };
+                            ui.label(
+                                RichText::new(text)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.fg_muted),
+                            );
+                        });
+                });
+            });
+
+        self.next_dev_modal = open;
     }
 
     fn render_splash_overlay(&mut self, ctx: &egui::Context, p: &ThemePalette) {
@@ -6085,6 +8491,117 @@ impl eframe::App for SpeccyApp {
         self.ui_frame += 1;
         self.poll_async_vault_scan(now);
 
+        // Poll ZXInfo "New This Week" async fetch & game downloads
+        if let Some(res) = self.zxinfo_feed.poll() {
+            match res {
+                Ok(n) => {
+                    self.toasts.push(
+                        "ZXInfo Feed Updated",
+                        format!("Loaded {n} latest releases from api.zxinfo.dk."),
+                        Role::Success,
+                        now,
+                    );
+                }
+                Err(e) => {
+                    self.toasts.push("ZXInfo Feed", e, Role::Warning, now);
+                }
+            }
+        }
+        let (dl_outcomes, batch_summary) = self.zxinfo_feed.poll_downloads();
+        let batch_running = self.zxinfo_feed.batch_active;
+        for dl_out in dl_outcomes {
+            if !batch_running && batch_summary.is_none() {
+                match dl_out.result {
+                    DownloadResult::Downloaded(paths) => {
+                        let first = paths
+                            .first()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".to_string());
+                        self.toasts.push(
+                            format!("Downloaded {}", dl_out.title),
+                            format!(
+                                "Saved {first} ({} file{}) — click Play to launch!",
+                                paths.len(),
+                                if paths.len() == 1 { "" } else { "s" }
+                            ),
+                            Role::Success,
+                            now,
+                        );
+                    }
+                    DownloadResult::Paid {
+                        ref price_label, ..
+                    } => {
+                        let price_txt = price_label
+                            .as_deref()
+                            .map(|pr| format!(" ({pr})"))
+                            .unwrap_or_default();
+                        self.toasts.push(
+                            format!("{} is a Paid Game", dl_out.title),
+                            format!("Switched to Buy{price_txt} button — click Buy to open the store page."),
+                            Role::Warning,
+                            now,
+                        );
+                    }
+                    DownloadResult::Failed(err) => {
+                        self.toasts.push(
+                            format!("Download Failed: {}", dl_out.title),
+                            err,
+                            Role::Danger,
+                            now,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((ok_cnt, fail_cnt)) = batch_summary {
+            let role = if ok_cnt > 0 { Role::Success } else { Role::Warning };
+            let detail = if fail_cnt > 0 {
+                format!("{ok_cnt} downloaded into your vault, {fail_cnt} skipped/external.")
+            } else {
+                format!("All {ok_cnt} games downloaded into your vault — rescanning library!")
+            };
+            self.toasts.push("Download All Complete", detail, role, now);
+            if ok_cnt > 0 && self.async_vault_scan.is_none() {
+                self.start_vault_rescan(false);
+            }
+        }
+        if self.deps_mgr.poll() {
+            self.toasts.push(
+                "Dependency Update Finished",
+                "Check the Settings & Dependency Manager log for details.",
+                Role::Success,
+                now,
+            );
+        }
+
+        // Poll Next Developer Loop file-watch & assembler events -> instant hot-load into jnext!
+        for ev in self.next_dev_loop.poll() {
+            match ev {
+                NextDevEvent::BuildSucceeded {
+                    build_num,
+                    nex_path,
+                    duration_ms,
+                    ..
+                } => {
+                    self.hot_load_next_dev_nex(&nex_path, build_num, duration_ms, now);
+                }
+                NextDevEvent::BuildFailed {
+                    build_num,
+                    duration_ms,
+                    ..
+                } => {
+                    self.toasts.push(
+                        format!("Next Build #{build_num} Failed"),
+                        format!("Assembler exited with error ({duration_ms} ms) — see Next Dev log."),
+                        Role::Danger,
+                        now,
+                    );
+                }
+                _ => {}
+            }
+        }
+
         let pure_fullscreen = self.fullscreen_game
             && matches!(self.mode, AppMode::Playing { .. })
             && self.async_vault_scan.is_none();
@@ -6104,21 +8621,28 @@ impl eframe::App for SpeccyApp {
                     game_idx,
                     edition_idx,
                 } => self.render_player(ui, &p, now, game_idx, edition_idx),
+                AppMode::PlayingNextDev => self.render_next_dev_player(ui, &p, now),
             }
         }
 
         if !pure_fullscreen {
             self.render_vault_folders_modal(&ctx, &p, now);
+            self.render_next_dev_window(&ctx, &p, now);
             self.toasts.show(&ctx, &p);
         }
         self.render_splash_overlay(&ctx, &p);
         self.persist_settings_if_changed();
 
-        // Request periodic repaint while scanner or initial-setup installers are active
+        // Request periodic repaint while scanner, ZXInfo fetch/downloads, dep updates, Next dev loop, or installers are active
         if self.key_bindings.installing.load(Ordering::Relaxed)
             || self.code_sheets.installing.load(Ordering::Relaxed)
+            || self.zxinfo_feed.loading
+            || self.zxinfo_feed.has_active_downloads()
+            || self.deps_mgr.updating
+            || self.next_dev_loop.is_watching()
+            || self.next_dev_loop.status == NextDevStatus::Building
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         } else if self.mode == AppMode::Library && !self.scanner.paused.load(Ordering::Relaxed) {
             let (st_total, _, _) = self.scanner.store.read().unwrap().counts();
             if st_total < self.scanner.total_editions {

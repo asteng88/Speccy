@@ -295,14 +295,33 @@ pub fn parse_tzx(raw: &[u8]) -> Result<ParsedTzx, String> {
                 });
             }
             0x18 => {
-                // CSW Recording: 4-byte block length
+                // CSW Recording: 4-byte block length, 2-byte pause, 3-byte sample rate,
+                // 1-byte compression (1=RLE, 2=Z-RLE), 4-byte stored pulses, then payload
                 if pos + 4 > raw.len() {
                     break;
                 }
                 let blen = read_u32(raw, pos) as usize;
-                pos += 4 + blen;
-                has_custom_blocks = true;
-                blocks.push(TzxBlock::MetaNoop);
+                pos += 4;
+                if pos + blen > raw.len() || blen < 10 {
+                    pos = (pos + blen).min(raw.len());
+                    blocks.push(TzxBlock::MetaNoop);
+                } else {
+                    let blk = &raw[pos..pos + blen];
+                    pos += blen;
+                    let pause_ms = read_u16(blk, 0);
+                    let sample_rate = read_u24(blk, 2) as u32;
+                    let comp = blk[5];
+                    has_custom_blocks = true;
+                    match crate::formats::decode_csw_pulses(sample_rate, comp, &blk[10..]) {
+                        Ok(pulses) if !pulses.is_empty() => {
+                            blocks.push(TzxBlock::PulseSequence { pulses });
+                            if pause_ms > 0 {
+                                blocks.push(TzxBlock::Pause { pause_ms });
+                            }
+                        }
+                        _ => blocks.push(TzxBlock::MetaNoop),
+                    }
+                }
             }
             0x19 => {
                 // Generalized Data Block (TZX v1.20)
@@ -494,6 +513,119 @@ pub fn parse_tzx(raw: &[u8]) -> Result<ParsedTzx, String> {
     })
 }
 
+/// Parses a standard ZX Spectrum `.TAP` tape image (sequence of `[u16 LE len][payload]` blocks)
+/// directly into `ParsedTzx` so it feeds the existing `TzxTapeDeck` with zero duplication!
+pub fn parse_tap(raw: &[u8]) -> Result<ParsedTzx, String> {
+    if raw.len() < 3 {
+        return Err("TAP file too short".to_string());
+    }
+    let mut pos = 0usize;
+    let mut blocks = Vec::new();
+    let mut code_blocks = Vec::new();
+    let mut raw_data_blocks = Vec::new();
+    let mut basic_block = None;
+    let mut pending_header: Option<(u8, String, u16, u16)> = None;
+
+    while pos + 2 <= raw.len() {
+        let len = read_u16(raw, pos) as usize;
+        pos += 2;
+        if len == 0 {
+            continue;
+        }
+        if pos + len > raw.len() {
+            // Tolerate truncated final block if we already parsed valid blocks
+            if !blocks.is_empty() {
+                break;
+            }
+            return Err(format!(
+                "Truncated TAP block at offset {}: expected {} bytes, {} remaining",
+                pos - 2,
+                len,
+                raw.len() - pos
+            ));
+        }
+        let payload = raw[pos..pos + len].to_vec();
+        pos += len;
+
+        let blk_idx = blocks.len();
+        raw_data_blocks.push((blk_idx, payload.clone()));
+
+        if len >= 19 && payload[0] == 0x00 {
+            let btype = payload[1];
+            let name = String::from_utf8_lossy(&payload[2..12]).trim().to_string();
+            let dlen = read_u16(&payload, 12);
+            let param1 = read_u16(&payload, 14);
+            pending_header = Some((btype, name, dlen, param1));
+        } else if len >= 2 && payload[0] == 0xFF {
+            if let Some((btype, name, dlen, param1)) = pending_header.take() {
+                let max_body = len.saturating_sub(2);
+                let body_len = if (dlen as usize) > 0 && (dlen as usize) <= max_body {
+                    dlen as usize
+                } else {
+                    max_body
+                };
+                let body = payload[1..1 + body_len].to_vec();
+                if btype == 0 && basic_block.is_none() {
+                    basic_block = Some(body);
+                } else if btype == 3 {
+                    code_blocks.push(TapeCodeBlock {
+                        name,
+                        block_type: btype,
+                        load_addr: param1,
+                        data: body,
+                    });
+                }
+            }
+        }
+
+        blocks.push(TzxBlock::StandardData {
+            pause_ms: 1000,
+            data: payload,
+        });
+    }
+
+    if blocks.is_empty() {
+        return Err("TAP file contains no valid data blocks".to_string());
+    }
+
+    Ok(ParsedTzx {
+        blocks,
+        code_blocks,
+        basic_block,
+        raw_data_blocks,
+        has_custom_blocks: false,
+        has_stop_48k: false,
+        hw_info: Vec::new(),
+        publisher: None,
+        year: None,
+    })
+}
+
+/// Parses a `.tzx`, `.tap`, `.blk`, `.pzx`, or `.csw` tape image based on magic header or filename extension.
+pub fn parse_tape(file_name: &str, raw: &[u8]) -> Result<ParsedTzx, String> {
+    if raw.len() >= 10 && &raw[0..7] == b"ZXTape!" {
+        return parse_tzx(raw);
+    }
+    if raw.len() >= 8 && &raw[0..4] == b"PZXT" {
+        return crate::formats::parse_pzx(raw);
+    }
+    if raw.len() >= 32 && &raw[0..22] == b"Compressed Square Wave" {
+        return crate::formats::parse_csw(raw);
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".pzx") {
+        return crate::formats::parse_pzx(raw);
+    }
+    if lower.ends_with(".csw") {
+        return crate::formats::parse_csw(raw);
+    }
+    if lower.ends_with(".tap") || lower.ends_with(".blk") {
+        return parse_tap(raw);
+    }
+    // Fallback: try TAP if valid length-prefixed block stream
+    parse_tap(raw).map_err(|e| format!("Not a valid TZX/TAP/PZX/CSW tape ({e})"))
+}
+
 fn parse_generalized_data_block(d: &[u8]) -> Option<TzxBlock> {
     if d.len() < 14 {
         return None;
@@ -587,6 +719,29 @@ fn parse_generalized_data_block(d: &[u8]) -> Option<TzxBlock> {
     })
 }
 
+/// Checks whether a TZX/TAP file targets the Timex TC2048 (hi-res / hi-colour port $FF).
+pub fn detect_is_tc2048(file_name: &str, rel_path: &str, parsed: &ParsedTzx) -> bool {
+    let fl = file_name.to_ascii_lowercase();
+    let rl = rel_path.to_ascii_lowercase();
+    if fl.contains("tc2048")
+        || fl.contains("tc-2048")
+        || fl.contains("ts2068")
+        || fl.contains("timex")
+        || fl.contains("zezito")
+        || rl.contains("tc2048")
+        || rl.contains("timex")
+    {
+        return true;
+    }
+    // TZX 0x33 Hardware Type: type 0x00 (Computer), id 0x0E = TC2048, id 0x0F = TS2068
+    for &(htype, hid, hinfo) in &parsed.hw_info {
+        if htype == 0x00 && (hid == 0x0E || hid == 0x0F) && (hinfo == 0x00 || hinfo == 0x01) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Checks whether a TZX file contains explicit 128K hardware metadata or BASIC clues.
 pub fn detect_is_128k(file_name: &str, rel_path: &str, parsed: &ParsedTzx) -> bool {
     let fl = file_name.to_lowercase();
@@ -670,11 +825,15 @@ fn extract_exact_slice(payload: &[u8], want: usize) -> Option<&[u8]> {
     }
 }
 
-/// Fast extraction of any uncompressed 6912-byte ZX Spectrum loading screen from a TZX file.
+/// Fast extraction of any uncompressed 6912-byte ZX Spectrum loading screen from a TZX or TAP file.
 /// Handles standard 6912 CODE blocks, headerless Standard/Turbo/PureData blocks with ANY custom
 /// flag byte, and split 6144-pixel + 768-attribute Speedlock/custom loader blocks!
 pub fn extract_fast_scr_rgba(raw: &[u8]) -> Option<Vec<u8>> {
-    let parsed = parse_tzx(raw).ok()?;
+    let parsed = if raw.len() >= 10 && &raw[0..7] == b"ZXTape!" {
+        parse_tzx(raw).ok()?
+    } else {
+        parse_tap(raw).ok()?
+    };
     // 1. Named 6912-byte CODE block
     for blk in &parsed.code_blocks {
         if blk.data.len() == 6912 && is_plausible_scr(&blk.data) {

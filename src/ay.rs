@@ -103,6 +103,17 @@ impl Ay38912 {
         self.events.push((ts, r as u8, masked));
     }
 
+    /// Restores all 16 AY-3-8912 registers and selected register immediately (for snapshot loading).
+    pub fn restore_state(&mut self, selected: u8, regs: &[u8; 16]) {
+        self.reset();
+        self.selected_reg = selected & 0x0F;
+        for r in 0..16usize {
+            let v = regs[r] & REG_MASKS[r];
+            self.regs[r] = v;
+            self.apply_synth_reg(r, v);
+        }
+    }
+
     pub fn begin_frame(&mut self) {
         self.events.clear();
     }

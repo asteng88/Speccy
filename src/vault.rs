@@ -2,6 +2,7 @@
 //! Scans `E:\TZX Vault\Tzx` (skipping macOS `._*` junk files) and caches the catalog to `vault_cache.json`.
 
 use crate::games::GAMES;
+use crate::snapshot::MediaFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -10,7 +11,264 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const DEFAULT_VAULT_ROOT: &str = r"E:\TZX Vault\Tzx";
 pub const DEFAULT_NEXT_ROOT: &str = r"E:\TZX Vault\Next";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 4;
+
+/// Resolves the default Speccy managed Library directory inside the folder where Speccy is installed
+/// (e.g. `<install_dir>\library`, alongside `media_cache`, `code_sheets`, and `key_bindings`).
+pub fn resolve_default_library_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("Cargo.toml").is_file() {
+            return cwd.join("library");
+        }
+        if cwd.join("app").join("Cargo.toml").is_file() {
+            return cwd.join("app").join("library");
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("Cargo.toml").is_file() {
+                return anc.join("library");
+            }
+        }
+        if let Some(dir) = exe.parent() {
+            return dir.join("library");
+        }
+    }
+    PathBuf::from("library")
+}
+
+/// Returns the `(classic_root, next_root)` paths that Speccy should index and download into
+/// based on whether the user chose pointer mode (`copy_to_library = false`) or copy-to-library mode.
+pub fn effective_vault_roots(
+    copy_to_library: bool,
+    tzx_src: &str,
+    next_src: &str,
+    library_path: &str,
+) -> (String, String) {
+    if !copy_to_library {
+        return (tzx_src.trim().to_string(), next_src.trim().to_string());
+    }
+    let lib_root = if library_path.trim().is_empty() {
+        resolve_default_library_dir()
+    } else {
+        PathBuf::from(library_path.trim())
+    };
+    (
+        lib_root.join("Classic").to_string_lossy().to_string(),
+        lib_root.join("Next").to_string_lossy().to_string(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibrarySyncStats {
+    pub copied: usize,
+    pub skipped_existing: usize,
+    pub failed: usize,
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb || cb.starts_with(&ca) || ca.starts_with(&cb)
+}
+
+fn copy_file_if_changed(src: &Path, dst: &Path, src_size: u64) -> Result<bool, String> {
+    if let Ok(meta) = fs::metadata(dst) {
+        if meta.is_file() && meta.len() == src_size {
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    fs::copy(src, dst).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    Ok(true)
+}
+
+/// Copies playable sibling esxDOS data files (e.g. `.bin`, `.dat`, `.spr`, `.pal`, `.pt3`, `.scr`)
+/// sitting in the same subfolder as a `.nex` game so Next games run cleanly from the copied library.
+fn copy_next_sibling_assets(
+    src_game_dir: &Path,
+    dst_game_dir: &Path,
+    stats: &mut LibrarySyncStats,
+) {
+    const SKIP_EXTS: &[&str] = &[
+        ".pdf", ".mp3", ".wav", ".flac", ".ogg", ".mp4", ".avi", ".mkv", ".doc", ".docx", ".rtf",
+        ".html", ".htm", ".url", ".lnk", ".exe", ".dll",
+    ];
+    let Ok(entries) = fs::read_dir(src_game_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str.starts_with("._") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if is_ignored_vault_folder(&name_str) {
+                continue;
+            }
+            copy_next_sibling_assets(&path, &dst_game_dir.join(&name), stats);
+        } else if ft.is_file() {
+            let lower = name_str.to_ascii_lowercase();
+            if SKIP_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+                continue;
+            }
+            // Playable game files themselves are already handled by the main loop
+            if MediaFormat::from_file_name(&name_str).is_some() {
+                continue;
+            }
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if sz == 0 || sz > 64 * 1024 * 1024 {
+                continue;
+            }
+            let dst = dst_game_dir.join(&name);
+            match copy_file_if_changed(&path, &dst, sz) {
+                Ok(true) => stats.copied += 1,
+                Ok(false) => stats.skipped_existing += 1,
+                Err(_) => stats.failed += 1,
+            }
+        }
+    }
+}
+
+/// Incrementally copies all playable 48K / 128K / TC2048 / Next games from the configured source
+/// folders into `<library_root>\Classic` and `<library_root>\Next` without touching source files.
+/// Non-game folders (`Manuals`, `Maps`, `Adverts`, `Newsletters`, `MP3`, `PC Disks`, PDFs, etc.)
+/// are automatically skipped, and already-copied files with matching sizes are skipped in O(1).
+pub fn sync_sources_to_library(
+    tzx_src: &Path,
+    next_src: Option<&Path>,
+    library_root: &Path,
+    progress: Option<&AtomicUsize>,
+) -> Result<LibrarySyncStats, String> {
+    let classic_dst_root = library_root.join("Classic");
+    let next_dst_root = library_root.join("Next");
+    fs::create_dir_all(&classic_dst_root)
+        .map_err(|e| format!("Could not create {}: {e}", classic_dst_root.display()))?;
+    fs::create_dir_all(&next_dst_root)
+        .map_err(|e| format!("Could not create {}: {e}", next_dst_root.display()))?;
+
+    let mut files: Vec<(PathBuf, u64, bool, bool)> = Vec::new();
+    if tzx_src.is_dir() && !paths_overlap(tzx_src, library_root) {
+        walk_vault_files(tzx_src, true, true, false, &mut files, None);
+    }
+    if let Some(nr) = next_src {
+        let same_dir = tzx_src
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&nr.to_string_lossy());
+        if !same_dir && nr.is_dir() && !paths_overlap(nr, library_root) {
+            walk_vault_files(nr, false, true, true, &mut files, None);
+        }
+    }
+
+    let mut stats = LibrarySyncStats::default();
+    let mut synced_next_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for (src_path, sz, is_next, from_next_root) in files {
+        let src_root = if from_next_root {
+            next_src.unwrap_or(tzx_src)
+        } else {
+            tzx_src
+        };
+        let rel = src_path
+            .strip_prefix(src_root)
+            .unwrap_or_else(|_| Path::new(src_path.file_name().unwrap_or_default()));
+        let dst_path = if is_next {
+            next_dst_root.join(rel)
+        } else {
+            classic_dst_root.join(rel)
+        };
+
+        match copy_file_if_changed(&src_path, &dst_path, sz) {
+            Ok(true) => {
+                stats.copied += 1;
+                if let Some(p) = progress {
+                    p.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(false) => {
+                stats.skipped_existing += 1;
+            }
+            Err(_) => {
+                stats.failed += 1;
+            }
+        }
+
+        // If a `.nex` game lives inside its own subfolder of the Next source dir, preserve sibling esxDOS assets!
+        if is_next {
+            if let (Some(src_parent), Some(dst_parent)) = (src_path.parent(), dst_path.parent()) {
+                if src_parent != src_root && synced_next_dirs.insert(src_parent.to_path_buf()) {
+                    copy_next_sibling_assets(src_parent, dst_parent, &mut stats);
+                }
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ReleaseStage {
+    Alpha = 0,
+    Preview = 1,
+    Beta = 2,
+    ReleaseCandidate = 3,
+    Final = 4,
+    Revised = 5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditionVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub has_numeric: bool,
+    pub stage: ReleaseStage,
+    pub stage_num: u32,
+    pub display: String,
+}
+
+impl EditionVersion {
+    pub fn sort_tuple(&self) -> (u32, u32, u32, ReleaseStage, u32) {
+        (self.major, self.minor, self.patch, self.stage, self.stage_num)
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        matches!(
+            self.stage,
+            ReleaseStage::Alpha
+                | ReleaseStage::Preview
+                | ReleaseStage::Beta
+                | ReleaseStage::ReleaseCandidate
+        )
+    }
+}
+
+impl Ord for EditionVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_tuple().cmp(&other.sort_tuple())
+    }
+}
+
+impl PartialOrd for EditionVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Summary of an available version upgrade within a multi-edition game (e.g. `v1.0 → v1.1` or `beta → final`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionUpgrade {
+    pub older_label: String,
+    pub newer_label: String,
+    pub latest_edition_idx: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TapeEdition {
@@ -22,6 +280,8 @@ pub struct TapeEdition {
     pub embedded_idx: Option<usize>,
     #[serde(default)]
     pub is_next: bool,
+    #[serde(default)]
+    pub version: Option<EditionVersion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +292,8 @@ pub struct VaultGame {
     pub software_house: String,
     pub year: Option<String>,
     pub editions: Vec<TapeEdition>,
+    #[serde(default)]
+    pub version_upgrade: Option<VersionUpgrade>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +498,7 @@ impl VaultCatalog {
                 } else {
                     format!("Next ({})", edition_label)
                 };
+                let parsed_ver = parse_edition_version(&file_name, &edition_label);
                 entry.editions.push(TapeEdition {
                     label,
                     file_name,
@@ -244,6 +507,7 @@ impl VaultCatalog {
                     size_bytes: *size_bytes,
                     embedded_idx: None,
                     is_next: true,
+                    version: parsed_ver,
                 });
                 continue;
             }
@@ -301,6 +565,7 @@ impl VaultCatalog {
                 edition_label
             };
 
+            let parsed_ver = parse_edition_version(&file_name, &label);
             entry.editions.push(TapeEdition {
                 label,
                 file_name,
@@ -309,6 +574,7 @@ impl VaultCatalog {
                 size_bytes: *size_bytes,
                 embedded_idx,
                 is_next: false,
+                version: parsed_ver,
             });
         }
 
@@ -354,6 +620,7 @@ impl VaultCatalog {
             let title = acc.display_title;
             let sort_key = sort_key_for_title(&title);
             let first_letter = first_index_char(&title);
+            let version_upgrade = compute_version_upgrade(&acc.editions);
             games.push(VaultGame {
                 title,
                 sort_key,
@@ -361,6 +628,7 @@ impl VaultCatalog {
                 software_house: best_house,
                 year: acc.year,
                 editions: acc.editions,
+                version_upgrade,
             });
         }
 
@@ -379,6 +647,60 @@ impl VaultCatalog {
             houses,
         }
     }
+}
+
+/// Non-game, documentation, media, and non-48K/128K/Next archive folders to skip during scanning.
+pub fn is_ignored_vault_folder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "adventure flyers"
+            | "adverts"
+            | "advertisements"
+            | "manuals"
+            | "maps"
+            | "mp3"
+            | "mp3s"
+            | "audio"
+            | "music"
+            | "newsletters"
+            | "pc disks"
+            | "pc"
+            | "inlays"
+            | "scans"
+            | "screenshots"
+            | "magazines"
+            | "books"
+            | "docs"
+            | "documentation"
+            | "instructions"
+            | "artwork"
+            | "covers"
+            | "posters"
+            | "flyers"
+            | "pdf"
+            | "pdfs"
+            | "videos"
+            | "poks"
+            | "pokes"
+            | "code_sheets"
+            | "key_bindings"
+            | "media_cache"
+            | "zx80"
+            | "zx81"
+            | "ql"
+            | "sinclair ql"
+            | "sam coupe"
+            | "sam_coupe"
+            | "amstrad"
+            | "cpc"
+            | "msx"
+            | "c64"
+            | "commodore 64"
+            | "amiga"
+            | "atari"
+            | "bbc"
+    )
 }
 
 fn walk_vault_files(
@@ -403,13 +725,31 @@ fn walk_vault_files(
         };
         let path = entry.path();
         if ft.is_dir() {
+            if is_ignored_vault_folder(&name_str) {
+                continue;
+            }
             walk_vault_files(&path, allow_tzx, allow_nex, from_next_root, out, progress);
-        } else if name_str.len() > 4 {
-            let ext = &name_str[name_str.len() - 4..];
-            let is_tzx = allow_tzx && ext.eq_ignore_ascii_case(".tzx");
-            let is_nex = allow_nex && ext.eq_ignore_ascii_case(".nex");
-            if is_tzx || is_nex {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        } else {
+            let Some(fmt) = MediaFormat::from_file_name(&name_str) else {
+                continue;
+            };
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if sz == 0 {
+                continue;
+            }
+            let (accept, is_nex) = match fmt {
+                MediaFormat::Nex => (allow_nex, true),
+                MediaFormat::Rom => (allow_tzx && sz <= 16_384, false),
+                MediaFormat::Zip => {
+                    match crate::formats::peek_zip_playable_entry(&path) {
+                        Some((_, MediaFormat::Nex)) => (allow_nex, true),
+                        Some((_, _classic)) => (allow_tzx, false),
+                        None => (false, false),
+                    }
+                }
+                _ => (allow_tzx, false),
+            };
+            if accept {
                 out.push((path, sz, is_nex, from_next_root));
                 if let Some(p) = progress {
                     p.fetch_add(1, Ordering::Relaxed);
@@ -421,16 +761,12 @@ fn walk_vault_files(
 
 /// Cleans a `.nex` filename into `(display_title, edition_label)`:
 /// e.g. `BombJack.nex` -> `("Bomb Jack", "")`, `CycloNEXT.nex` -> `("CycloNEXT", "")`,
-/// `AlienNeoplasma_EN.nex` -> `("Alien Neoplasma", "EN")`.
+/// `AlienNeoplasma_EN.nex` -> `("Alien Neoplasma", "EN")`, `Epic64_v1.1.nex` -> `("Epic 64", "v1.1")`.
 fn parse_nex_filename(file_name: &str) -> (String, String) {
-    let stem = file_name
-        .strip_suffix(".nex")
-        .or_else(|| file_name.strip_suffix(".NEX"))
-        .unwrap_or(file_name)
-        .trim();
+    let stem = strip_supported_ext(file_name).trim();
 
     let mut base = stem.to_string();
-    let mut edition_label = String::new();
+    let mut edition_parts: Vec<String> = Vec::new();
 
     // Detect trailing language suffix like _EN, _RU, _SP, _ES, _DE, _FR, _IT, _PT
     const LANG_SUFFIXES: &[&str] = &["EN", "ES", "SP", "RU", "DE", "FR", "IT", "PT", "PL", "NL"];
@@ -438,12 +774,44 @@ fn parse_nex_filename(file_name: &str) -> (String, String) {
         if let Some(pos) = base.rfind(sep) {
             let tail = base[pos + 1..].trim();
             if LANG_SUFFIXES.iter().any(|l| tail.eq_ignore_ascii_case(l)) && pos >= 2 {
-                edition_label = tail.to_ascii_uppercase();
+                edition_parts.push(tail.to_ascii_uppercase());
                 base = base[..pos].trim().to_string();
                 break;
             }
         }
     }
+
+    // Strip trailing version / pre-release markers (e.g. -v1.1, _v1_2, -RC1-CANDIDATE, -Beta, -Final)
+    let lower_b = base.to_ascii_lowercase();
+    let ver_markers = [
+        "-v", "_v", " v", "-rc", "_rc", " rc", "-beta", "_beta", " beta", "-alpha", "_alpha",
+        " alpha", "-final", "_final", " final", "-demo", "_demo",
+    ];
+    let mut cut_at: Option<usize> = None;
+    for m in &ver_markers {
+        if let Some(pos) = lower_b.find(m) {
+            if pos >= 2 {
+                let after = &lower_b[pos + m.len()..];
+                let valid = if m.ends_with('v') {
+                    after.chars().next().map_or(false, |c| c.is_ascii_digit())
+                } else {
+                    true
+                };
+                if valid && cut_at.map_or(true, |c| pos < c) {
+                    cut_at = Some(pos);
+                }
+            }
+        }
+    }
+    if let Some(pos) = cut_at {
+        let tag = base[pos..].trim_start_matches(['-', '_', ' ']).trim().to_string();
+        base = base[..pos].trim_end_matches(['-', '_', ' ']).trim().to_string();
+        if !tag.is_empty() {
+            edition_parts.insert(0, tag);
+        }
+    }
+
+    let edition_label = edition_parts.join(" · ");
 
     // Replace underscores with spaces and gently split CamelCase words (preserving all-caps like CycloNEXT)
     let replaced = base.replace('_', " ");
@@ -463,6 +831,33 @@ fn parse_nex_filename(file_name: &str) -> (String, String) {
     (if clean.is_empty() { stem.to_string() } else { clean }, edition_label)
 }
 
+fn strip_one_ext<'a>(s: &'a str, exts: &[&str]) -> Option<&'a str> {
+    let dot = s.rfind('.')?;
+    let tail = &s[dot..];
+    if exts.iter().any(|e| tail.eq_ignore_ascii_case(e)) {
+        Some(&s[..dot])
+    } else {
+        None
+    }
+}
+
+fn strip_supported_ext(file_name: &str) -> &str {
+    const MEDIA_EXTS: &[&str] = &[
+        ".tzx", ".tap", ".pzx", ".csw", ".blk", ".z80", ".sna", ".snx", ".szx", ".slt", ".sp",
+        ".rom", ".if2", ".dsk", ".mgt", ".img", ".mdr", ".trd", ".scl", ".opd", ".opu", ".wdr",
+        ".nex",
+    ];
+    // Strip `.zip` container suffix first, then any compound media extension (e.g. `Game.tzx.zip`)
+    let mut stem = file_name;
+    if let Some(s) = strip_one_ext(stem, &[".zip"]) {
+        stem = s;
+    }
+    if let Some(s) = strip_one_ext(stem, MEDIA_EXTS) {
+        stem = s;
+    }
+    stem
+}
+
 fn folder_hint(rel_path: &str) -> Option<String> {
     let parts: Vec<&str> = rel_path.split(['\\', '/']).collect();
     if parts.len() >= 2 {
@@ -471,6 +866,13 @@ fn folder_hint(rel_path: &str) -> Option<String> {
             || top.eq_ignore_ascii_case("Compilations")
             || top.eq_ignore_ascii_case("Covertapes")
             || top.eq_ignore_ascii_case("v1.20 Files")
+            || top.eq_ignore_ascii_case("+3 Disks")
+            || top.eq_ignore_ascii_case("+D Disks")
+            || top.eq_ignore_ascii_case("Interface 2 Roms")
+            || top.eq_ignore_ascii_case("Microdrive Cartridges")
+            || top.eq_ignore_ascii_case("Opus Disks")
+            || top.eq_ignore_ascii_case("Other Tapes")
+            || top.eq_ignore_ascii_case("Wafadrive")
         {
             return Some(parts[..parts.len() - 1].join("/"));
         }
@@ -478,13 +880,9 @@ fn folder_hint(rel_path: &str) -> Option<String> {
     None
 }
 
-/// Extracts `(base_title, edition_label, parenthetical_tags)` from a `.tzx` filename.
+/// Extracts `(base_title, edition_label, parenthetical_tags)` from a `.tzx`/`.tap`/`.z80`/`.sna`/`.szx` filename.
 fn parse_filename(file_name: &str) -> (String, String, Vec<String>) {
-    let stem = file_name
-        .strip_suffix(".tzx")
-        .or_else(|| file_name.strip_suffix(".TZX"))
-        .unwrap_or(file_name)
-        .trim();
+    let stem = strip_supported_ext(file_name).trim();
 
     // Collect parenthetical tags (...)
     let mut paren_tags = Vec::new();
@@ -518,6 +916,7 @@ fn parse_filename(file_name: &str) -> (String, String, Vec<String>) {
         " - 48k",
         " - 128k",
         " - 16k",
+        " - TC2048",
         " - Text Only",
         " - Side ",
         " - Tape ",
@@ -526,9 +925,22 @@ fn parse_filename(file_name: &str) -> (String, String, Vec<String>) {
         " - Hard",
         " - Re-Release",
         " - Release",
+        " - Beta",
+        " - Final",
+        " - RC",
+        " - Alpha",
+        " v0.",
         " v1.",
         " v2.",
         " v3.",
+        " v4.",
+        " v5.",
+        "_v0.",
+        "_v1.",
+        "_v2.",
+        "_v3.",
+        " beta",
+        " final",
     ];
 
     let mut base = clean.clone();
@@ -558,7 +970,7 @@ fn parse_filename(file_name: &str) -> (String, String, Vec<String>) {
     (base, edition_label, paren_tags)
 }
 
-fn normalize_title_key(title: &str) -> String {
+pub fn normalize_title_key(title: &str) -> String {
     let mut s = String::with_capacity(title.len());
     for ch in title.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -566,6 +978,187 @@ fn normalize_title_key(title: &str) -> String {
         }
     }
     s
+}
+
+/// Parses structured version and release stage metadata from an edition's filename and label
+/// (e.g., `v1.0`, `v1.1`, `Version 2`, `beta`, `rc1`, `final`, `revised`).
+pub fn parse_edition_version(file_name: &str, label: &str) -> Option<EditionVersion> {
+    let combined = format!("{} {}", strip_supported_ext(file_name), label);
+    let lower = combined.to_ascii_lowercase();
+
+    // 1. Detect stage token
+    let mut stage: Option<(ReleaseStage, u32, String)> = None;
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for (i, &tok) in tokens.iter().enumerate() {
+        if tok == "alpha" || tok == "wip" || tok == "proto" || tok == "prototype" {
+            let n = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            stage = Some((ReleaseStage::Alpha, n, "alpha".to_string()));
+        } else if tok == "preview" || tok == "demo" {
+            let n = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            stage = Some((ReleaseStage::Preview, n, tok.to_string()));
+        } else if tok == "beta" || (tok.starts_with("beta") && tok[4..].chars().all(|c| c.is_ascii_digit())) {
+            let n = if tok.len() > 4 {
+                tok[4..].parse::<u32>().unwrap_or(0)
+            } else {
+                tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0)
+            };
+            let lbl = if n > 0 { format!("beta {n}") } else { "beta".to_string() };
+            stage = Some((ReleaseStage::Beta, n, lbl));
+        } else if tok.starts_with("rc") && tok.len() >= 3 && tok[2..].chars().all(|c| c.is_ascii_digit()) {
+            let n = tok[2..].parse::<u32>().unwrap_or(1);
+            stage = Some((ReleaseStage::ReleaseCandidate, n, format!("rc{n}")));
+        } else if tok == "final" || tok == "gold" {
+            stage = Some((ReleaseStage::Final, 0, "final".to_string()));
+        } else if tok == "revised" || tok == "fixed" || tok == "bugfix" {
+            stage = Some((ReleaseStage::Revised, 0, tok.to_string()));
+        }
+    }
+
+    // 2. Detect numeric version (v1.0, v1.2.3, ver 2.1, version 2, v1_1)
+    let mut numeric: Option<(u32, u32, u32, String)> = None;
+    for (i, &tok) in tokens.iter().enumerate() {
+        if let Some(rest) = tok.strip_prefix('v') {
+            if let Some(parsed) = parse_dotted_version(rest) {
+                numeric = Some(parsed);
+                break;
+            }
+            // Handle underscore-split `v1_1` -> tokens `["v1", "1"]`
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(maj) = rest.parse::<u32>() {
+                    if let Some(min) = tokens.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                        if maj <= 20 && min <= 99 {
+                            numeric = Some((maj, min, 0, format!("v{maj}.{min}")));
+                            break;
+                        }
+                    } else if maj >= 1 && maj <= 20 {
+                        numeric = Some((maj, 0, 0, format!("v{maj}")));
+                        break;
+                    }
+                }
+            }
+        } else if tok == "version" || tok == "ver" || tok == "rev" || tok == "release" {
+            if let Some(&next) = tokens.get(i + 1) {
+                if let Some(parsed) = parse_dotted_version(next) {
+                    numeric = Some(parsed);
+                    break;
+                } else if let Ok(maj) = next.parse::<u32>() {
+                    if maj >= 1 && maj <= 20 {
+                        numeric = Some((maj, 0, 0, format!("v{maj}")));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    match (numeric, stage) {
+        (Some((maj, min, pat, vstr)), Some((st, snum, slbl))) => {
+            let display = if st == ReleaseStage::Final {
+                vstr
+            } else {
+                format!("{vstr} {slbl}")
+            };
+            Some(EditionVersion {
+                major: maj,
+                minor: min,
+                patch: pat,
+                has_numeric: true,
+                stage: st,
+                stage_num: snum,
+                display,
+            })
+        }
+        (Some((maj, min, pat, vstr)), None) => Some(EditionVersion {
+            major: maj,
+            minor: min,
+            patch: pat,
+            has_numeric: true,
+            stage: ReleaseStage::Final,
+            stage_num: 0,
+            display: vstr,
+        }),
+        (None, Some((st, snum, slbl))) => Some(EditionVersion {
+            major: 0,
+            minor: 0,
+            patch: 0,
+            has_numeric: false,
+            stage: st,
+            stage_num: snum,
+            display: slbl,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn parse_dotted_version(s: &str) -> Option<(u32, u32, u32, String)> {
+    let mut parts = s.split('.');
+    let p0 = parts.next()?;
+    let p1 = parts.next()?;
+    if p0.is_empty() || p1.is_empty() || !p0.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let maj = p0.parse::<u32>().ok()?;
+    let p1_digits: String = p1.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if p1_digits.is_empty() {
+        return None;
+    }
+    let min = p1_digits.parse::<u32>().ok()?;
+    if maj > 99 || min > 999 {
+        return None;
+    }
+    if let Some(p2) = parts.next() {
+        let p2_digits: String = p2.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(pat) = p2_digits.parse::<u32>() {
+            return Some((maj, min, pat, format!("v{maj}.{min}.{pat}")));
+        }
+    }
+    Some((maj, min, 0, format!("v{maj}.{min}")))
+}
+
+/// Detects whether a multi-edition game has a strict version upgrade (e.g. `v1.0 → v1.1`, `beta → final`).
+pub fn compute_version_upgrade(editions: &[TapeEdition]) -> Option<VersionUpgrade> {
+    if editions.len() < 2 {
+        return None;
+    }
+    let versioned: Vec<(usize, &EditionVersion)> = editions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.version.as_ref().map(|v| (i, v)))
+        .collect();
+
+    if versioned.len() >= 2 {
+        let (min_idx, min_v) = versioned.iter().min_by(|a, b| a.1.cmp(b.1))?;
+        let (max_idx, max_v) = versioned.iter().max_by(|a, b| a.1.cmp(b.1))?;
+        if min_idx != max_idx && max_v > min_v {
+            return Some(VersionUpgrade {
+                older_label: min_v.display.clone(),
+                newer_label: max_v.display.clone(),
+                latest_edition_idx: *max_idx,
+            });
+        }
+    } else if versioned.len() == 1 {
+        // Case: one edition is explicitly a pre-release (`beta`, `rc1`, `preview`, `alpha`)
+        // and another edition in the same game is a clean unversioned release (`final`)!
+        let (pre_idx, pre_v) = versioned[0];
+        if pre_v.is_prerelease() {
+            if let Some((fin_idx, _)) = editions
+                .iter()
+                .enumerate()
+                .find(|(i, e)| *i != pre_idx && e.version.is_none())
+            {
+                return Some(VersionUpgrade {
+                    older_label: pre_v.display.clone(),
+                    newer_label: "final".to_string(),
+                    latest_edition_idx: fin_idx,
+                });
+            }
+        }
+    }
+    None
 }
 
 fn sort_key_for_title(title: &str) -> String {
@@ -989,5 +1582,193 @@ mod tests {
         assert!(empty.games.is_empty());
         assert!(empty.houses.is_empty());
         let _ = fs::remove_dir(&tmp);
+    }
+
+    #[test]
+    fn tracks_edition_versions_and_detects_upgrades() {
+        let v10 = parse_edition_version("Epic 64 v1.0.tap", "v1.0").unwrap();
+        let v11 = parse_edition_version("Epic 64 v1.1.tap", "v1.1").unwrap();
+        assert!(v11 > v10);
+        assert_eq!(v10.display, "v1.0");
+        assert_eq!(v11.display, "v1.1");
+
+        let mk_ed = |fname: &str, lbl: &str| TapeEdition {
+            label: lbl.to_string(),
+            file_name: fname.to_string(),
+            rel_path: fname.to_string(),
+            full_path: fname.to_string(),
+            size_bytes: 1024,
+            embedded_idx: None,
+            is_next: false,
+            version: parse_edition_version(fname, lbl),
+        };
+
+        let eds = vec![
+            mk_ed("Epic 64 v1.0.tap", "v1.0"),
+            mk_ed("Epic 64 v1.1.tap", "v1.1"),
+        ];
+        let upg = compute_version_upgrade(&eds).expect("v1.0 -> v1.1 upgrade");
+        assert_eq!(upg.older_label, "v1.0");
+        assert_eq!(upg.newer_label, "v1.1");
+        assert_eq!(upg.latest_edition_idx, 1);
+
+        // Beta -> Final (even when Final is unversioned release)
+        let eds_bf = vec![
+            mk_ed("Zezito (beta).tap", "beta"),
+            mk_ed("Zezito.tap", "Original Release"),
+        ];
+        let upg_bf = compute_version_upgrade(&eds_bf).expect("beta -> final upgrade");
+        assert_eq!(upg_bf.older_label, "beta");
+        assert_eq!(upg_bf.newer_label, "final");
+        assert_eq!(upg_bf.latest_edition_idx, 1);
+
+        // Non-versioned editions should NOT trigger a false upgrade badge
+        let eds_plain = vec![
+            mk_ed("Jetpac.tzx", "Original Release"),
+            mk_ed("Jetpac (Ricochet).tzx", "Ricochet"),
+        ];
+        assert!(compute_version_upgrade(&eds_plain).is_none());
+    }
+
+    #[test]
+    fn vault_scanner_indexes_all_48k_128k_next_formats_and_ignores_non_games() {
+        let tmp = std::env::temp_dir().join("zx_vault_formats_filter_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Ignored non-game folders (from user archive layout)
+        for folder in [
+            "Adventure Flyers",
+            "Adverts",
+            "Manuals",
+            "Maps",
+            "MP3",
+            "Newsletters",
+            "PC Disks",
+        ] {
+            let d = tmp.join(folder);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("readme.pdf"), b"%PDF-1.4").unwrap();
+            fs::write(d.join("should_ignore.tzx"), b"ZXTape!\x1a\x01\x14").unwrap();
+            fs::write(d.join("track.mp3"), b"ID3").unwrap();
+        }
+
+        // Playable 48K/128K/Next folders & formats
+        let playable_files: &[(&str, &str, Vec<u8>)] = &[
+            ("+3 Disks", "Dizzy.dsk", vec![0u8; 512]),
+            ("+D Disks", "SabreWulf.mgt", vec![0u8; 512]),
+            ("Interface 2 Roms", "Jetpac.rom", vec![0xF3u8; 16384]),
+            ("Interface 2 Roms", "TooBigSystemRom.rom", vec![0u8; 32768]), // must be ignored (>16K)
+            ("Microdrive Cartridges", "Shadowfire.mdr", vec![0u8; 543]),
+            ("Opus Disks", "Elite.opd", vec![0u8; 512]),
+            ("Other Tapes", "ManicMiner.pzx", b"PZXT\x02\x00\x00\x00\x01\x00".to_vec()),
+            ("Other Tapes", "ChuckieEgg.csw", vec![0u8; 64]),
+            ("Tzx", "AticAtac.tzx", b"ZXTape!\x1a\x01\x14".to_vec()),
+            ("Tzx", "CobraCommand.tap", vec![0u8; 32]),
+            ("Tzx", "Manual.pdf", b"%PDF-1.7".to_vec()), // must be ignored
+            ("Tzx", "Map.png", b"\x89PNG".to_vec()),     // must be ignored
+            ("Wafadrive", "AntAttack.wdr", vec![0u8; 256]),
+            ("Next", "ZezitoNext.nex", b"NextV1.2".to_vec()),
+        ];
+
+        for (dir, name, bytes) in playable_files {
+            let d = tmp.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(name), bytes).unwrap();
+        }
+
+        let cat = VaultCatalog::scan_directories(&tmp, None, None);
+        let names: Vec<String> = cat
+            .games
+            .iter()
+            .flat_map(|g| g.editions.iter().map(|e| e.file_name.clone()))
+            .collect();
+
+        assert!(names.iter().any(|n| n == "Dizzy.dsk"));
+        assert!(names.iter().any(|n| n == "SabreWulf.mgt"));
+        assert!(names.iter().any(|n| n == "Jetpac.rom"));
+        assert!(names.iter().any(|n| n == "Shadowfire.mdr"));
+        assert!(names.iter().any(|n| n == "Elite.opd"));
+        assert!(names.iter().any(|n| n == "ManicMiner.pzx"));
+        assert!(names.iter().any(|n| n == "ChuckieEgg.csw"));
+        assert!(names.iter().any(|n| n == "AticAtac.tzx"));
+        assert!(names.iter().any(|n| n == "CobraCommand.tap"));
+        assert!(names.iter().any(|n| n == "AntAttack.wdr"));
+        assert!(names.iter().any(|n| n == "ZezitoNext.nex"));
+
+        // Non-games and >16K ROMs must NOT be indexed
+        assert!(!names.iter().any(|n| n == "should_ignore.tzx"));
+        assert!(!names.iter().any(|n| n == "readme.pdf"));
+        assert!(!names.iter().any(|n| n == "Manual.pdf"));
+        assert!(!names.iter().any(|n| n == "Map.png"));
+        assert!(!names.iter().any(|n| n == "TooBigSystemRom.rom"));
+
+        // Next game classified as is_next
+        let next_ed = cat
+            .games
+            .iter()
+            .flat_map(|g| g.editions.iter())
+            .find(|e| e.file_name == "ZezitoNext.nex")
+            .unwrap();
+        assert!(next_ed.is_next);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_sources_to_library_copies_playable_games_and_is_incremental() {
+        let base = std::env::temp_dir().join("zx_vault_copy_library_test");
+        let _ = fs::remove_dir_all(&base);
+        let src_classic = base.join("source_classic");
+        let src_next = base.join("source_next");
+        let lib_dir = base.join("speccy_library");
+        fs::create_dir_all(src_classic.join("Tzx")).unwrap();
+        fs::create_dir_all(src_classic.join("Manuals")).unwrap();
+        fs::create_dir_all(src_next.join("CoolNextGame")).unwrap();
+
+        fs::write(src_classic.join("Tzx").join("Jetpac.tzx"), b"ZXTape!\x1a\x01\x14").unwrap();
+        fs::write(src_classic.join("Tzx").join("Notes.pdf"), b"%PDF-1.7").unwrap();
+        fs::write(src_classic.join("Manuals").join("Ignored.tzx"), b"ZXTape!\x1a\x01\x14").unwrap();
+        fs::write(src_next.join("CoolNextGame").join("game.nex"), b"NextV1.2DATA").unwrap();
+        fs::write(src_next.join("CoolNextGame").join("level1.bin"), b"\x01\x02\x03\x04").unwrap();
+
+        // First sync: copies Jetpac.tzx, game.nex, and sibling level1.bin; skips Manuals & Notes.pdf
+        let s1 = sync_sources_to_library(&src_classic, Some(&src_next), &lib_dir, None).unwrap();
+        assert_eq!(s1.copied, 3);
+        assert_eq!(s1.skipped_existing, 0);
+        assert_eq!(s1.failed, 0);
+        assert!(lib_dir.join("Classic").join("Tzx").join("Jetpac.tzx").is_file());
+        assert!(!lib_dir.join("Classic").join("Tzx").join("Notes.pdf").exists());
+        assert!(!lib_dir.join("Classic").join("Manuals").exists());
+        assert!(lib_dir.join("Next").join("CoolNextGame").join("game.nex").is_file());
+        assert!(lib_dir.join("Next").join("CoolNextGame").join("level1.bin").is_file());
+        // Original source untouched
+        assert!(src_classic.join("Tzx").join("Jetpac.tzx").is_file());
+
+        // Second sync: skips all 3 existing files (O(1) incremental)
+        let s2 = sync_sources_to_library(&src_classic, Some(&src_next), &lib_dir, None).unwrap();
+        assert_eq!(s2.copied, 0);
+        assert_eq!(s2.skipped_existing, 3);
+
+        // Verify effective_vault_roots switches between pointer and library modes
+        let (p_tzx, p_nex) = effective_vault_roots(
+            false,
+            &src_classic.to_string_lossy(),
+            &src_next.to_string_lossy(),
+            &lib_dir.to_string_lossy(),
+        );
+        assert_eq!(PathBuf::from(&p_tzx), src_classic);
+        assert_eq!(PathBuf::from(&p_nex), src_next);
+
+        let (c_tzx, c_nex) = effective_vault_roots(
+            true,
+            &src_classic.to_string_lossy(),
+            &src_next.to_string_lossy(),
+            &lib_dir.to_string_lossy(),
+        );
+        assert_eq!(PathBuf::from(&c_tzx), lib_dir.join("Classic"));
+        assert_eq!(PathBuf::from(&c_nex), lib_dir.join("Next"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

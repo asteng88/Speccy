@@ -6,6 +6,7 @@
 
 # User runtime caches, screenshots, and local settings
 /media_cache/
+/library/
 /shots/
 /dist/
 user_settings.json

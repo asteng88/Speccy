@@ -5,11 +5,18 @@
 use crate::audio::AUDIO_SAMPLE_RATE;
 use crate::ay::Ay38912;
 use crate::rom::{ROM_128K_0, ROM_128K_1, ROM_48K};
-use crate::tzx::{decode_scr_rgba, detect_is_128k, parse_tzx, ParsedTzx, TzxTapeDeck, ZX_PALETTE};
+use crate::snapshot::{
+    decode_timex_hicolour_rgba, decode_timex_hires_256_rgba, parse_snapshot, LoadedSnapshot,
+    MediaFormat,
+};
+use crate::tzx::{
+    decode_scr_rgba, detect_is_128k, detect_is_tc2048, parse_tape, ParsedTzx, TzxTapeDeck,
+    ZX_PALETTE,
+};
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, Wrapping};
 use z80emu::host::TsCounter;
-use z80emu::{Cpu, CpuFlags, Io, Memory, Prefix, StkReg16, Z80NMOS};
+use z80emu::{Cpu, CpuFlags, InterruptMode, Io, Memory, Prefix, StkReg16, Z80NMOS};
 
 pub const TSTATES_PER_FRAME_48K: i32 = 69_888; // 312 lines * 224 T-states (PAL 48K, 50.08 Hz)
 pub const TSTATES_PER_FRAME_128K: i32 = 70_908; // 311 lines * 228 T-states (PAL 128K, 50.02 Hz)
@@ -18,6 +25,9 @@ pub const SCREEN_H: usize = 192;
 pub const BORDER_PX: usize = 24;
 pub const FULL_W: usize = SCREEN_W + BORDER_PX * 2; // 304
 pub const FULL_H: usize = SCREEN_H + BORDER_PX * 2; // 240
+pub const HIRES_SCREEN_W: usize = 512;
+pub const HIRES_BORDER_X: usize = BORDER_PX * 2; // 48
+pub const HIRES_FULL_W: usize = HIRES_SCREEN_W + HIRES_BORDER_X * 2; // 608
 
 const SAMPLES_PER_FRAME: usize = (AUDIO_SAMPLE_RATE as usize) / 50; // 882 samples per 50Hz frame
 
@@ -33,6 +43,7 @@ pub enum LoadSpeedMode {
 pub enum MachineModel {
     Spectrum48k,
     Spectrum128k,
+    TimexTc2048,
     SpectrumNext,
 }
 
@@ -41,35 +52,44 @@ impl MachineModel {
         match self {
             MachineModel::Spectrum48k => "48K",
             MachineModel::Spectrum128k => "128K",
+            MachineModel::TimexTc2048 => "TC2048",
             MachineModel::SpectrumNext => "Next",
         }
     }
 
     pub fn tstates_per_frame(self) -> i32 {
         match self {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => TSTATES_PER_FRAME_48K,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                TSTATES_PER_FRAME_48K
+            }
             MachineModel::Spectrum128k => TSTATES_PER_FRAME_128K,
         }
     }
 
     pub fn int_duration(self) -> i32 {
         match self {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => 32,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                32
+            }
             MachineModel::Spectrum128k => 36,
         }
     }
 
     pub fn tstates_per_line(self) -> i32 {
         match self {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => 224,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                224
+            }
             MachineModel::Spectrum128k => 228,
         }
     }
 
     pub fn first_paper_line(self) -> i32 {
         match self {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => 64, // 64 * 224 = 14,336 T-states
-            MachineModel::Spectrum128k => 63,                             // 63 * 228 = 14,364 T-states
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                64 // 64 * 224 = 14,336 T-states
+            }
+            MachineModel::Spectrum128k => 63, // 63 * 228 = 14,364 T-states
         }
     }
 }
@@ -79,7 +99,9 @@ pub struct SpectrumSnapshot {
     pub model: MachineModel,
     pub cpu: Z80NMOS,
     pub ram_banks: [[u8; 16384]; 8],
+    pub custom_rom: Option<Box<[u8; 16384]>>,
     pub port_7ffd: u8,
+    pub port_ff: u8,
     pub paging_locked: bool,
     pub border: u8,
     pub ay: Ay38912,
@@ -88,10 +110,17 @@ pub struct SpectrumSnapshot {
 
 pub struct SpectrumBus {
     pub model: MachineModel,
-    /// 8 x 16 KiB RAM banks (48K uses banks 5, 2, 0; 128K uses all 0..7)
+    /// 8 x 16 KiB RAM banks (48K/TC2048 use banks 5, 2, 0; 128K uses all 0..7)
     pub ram_banks: [[u8; 16384]; 8],
+    /// Optional 16 KiB Sinclair Interface 2 ROM cartridge mapped at 0x0000..=0x3FFF
+    pub custom_rom: Option<Box<[u8; 16384]>>,
     /// Port 0x7FFD paging latch (128K mode)
     pub port_7ffd: u8,
+    /// Timex TC2048 SCLD video control port 0xFF:
+    /// bits 2..0: 0=std 0x4000, 1=std 0x6000, 2=Hi-Colour 8x1, 6=Hi-Res 512x192
+    /// bits 5..3: Hi-Res ink/paper colour pair (0..7)
+    /// bit 6: disable 50 Hz timer interrupt
+    pub port_ff: u8,
     pub ram_page: usize,     // bank mapped at 0xC000..=0xFFFF (0..7)
     pub screen_bank: usize,  // active display bank (5 or 7)
     pub rom_bank: usize,     // active ROM in 128K mode (0 = 128K editor, 1 = 48K BASIC)
@@ -125,7 +154,9 @@ impl SpectrumBus {
         Self {
             model,
             ram_banks: [[0u8; 16384]; 8],
+            custom_rom: None,
             port_7ffd: 0,
+            port_ff: 0,
             ram_page: 0,
             screen_bank: 5,
             rom_bank: 0,
@@ -153,30 +184,56 @@ impl SpectrumBus {
 
     #[inline]
     pub fn is_48k_rom_active(&self) -> bool {
+        if self.custom_rom.is_some() {
+            return false;
+        }
         match self.model {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => true,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                true
+            }
             MachineModel::Spectrum128k => self.rom_bank == 1,
         }
     }
 
     #[inline]
+    pub fn timex_mode_label(&self) -> &'static str {
+        match self.port_ff & 0x07 {
+            1 => "Screen 1 (0x6000)",
+            2 => "Hi-Colour (256×192, 8×1)",
+            6 => "Hi-Res (512×192)",
+            _ => "Standard (256×192)",
+        }
+    }
+
+    #[inline]
     pub fn active_screen_slice(&self) -> &[u8] {
-        &self.ram_banks[self.screen_bank][0..6912]
+        if self.model == MachineModel::TimexTc2048 && (self.port_ff & 0x07) == 1 {
+            &self.ram_banks[5][0x2000..0x2000 + 6912]
+        } else {
+            &self.ram_banks[self.screen_bank][0..6912]
+        }
     }
 
     #[inline]
     pub fn read_byte(&self, addr: u16) -> u8 {
         match addr {
-            0x0000..=0x3FFF => match self.model {
-                MachineModel::Spectrum48k | MachineModel::SpectrumNext => ROM_48K[addr as usize],
-                MachineModel::Spectrum128k => {
-                    if self.rom_bank == 0 {
-                        ROM_128K_0[addr as usize]
-                    } else {
-                        ROM_128K_1[addr as usize]
+            0x0000..=0x3FFF => {
+                if let Some(ref cart) = self.custom_rom {
+                    return cart[addr as usize];
+                }
+                match self.model {
+                    MachineModel::Spectrum48k
+                    | MachineModel::TimexTc2048
+                    | MachineModel::SpectrumNext => ROM_48K[addr as usize],
+                    MachineModel::Spectrum128k => {
+                        if self.rom_bank == 0 {
+                            ROM_128K_0[addr as usize]
+                        } else {
+                            ROM_128K_1[addr as usize]
+                        }
                     }
                 }
-            },
+            }
             0x4000..=0x7FFF => self.ram_banks[5][(addr - 0x4000) as usize],
             0x8000..=0xBFFF => self.ram_banks[2][(addr - 0x8000) as usize],
             0xC000..=0xFFFF => self.ram_banks[self.ram_page][(addr - 0xC000) as usize],
@@ -253,7 +310,10 @@ impl SpectrumBus {
         if self.tape.streaming {
             let dt = ts - self.last_tape_ts;
             if dt > 0 {
-                let is_48k = self.model == MachineModel::Spectrum48k;
+                let is_48k = matches!(
+                    self.model,
+                    MachineModel::Spectrum48k | MachineModel::TimexTc2048
+                );
                 let stop_for_flash = self.flash_load_enabled && !self.cpu_in_rom_ld_bytes;
                 if self.record_ear_audio {
                     self.tape.advance_with_events(
@@ -307,7 +367,10 @@ impl Io for SpectrumBus {
                     self.tape.resume();
                 }
                 if !self.tape.stopped && self.fe_reads_this_frame > 24 {
-                    let is_48k = self.model == MachineModel::Spectrum48k;
+                    let is_48k = matches!(
+                        self.model,
+                        MachineModel::Spectrum48k | MachineModel::TimexTc2048
+                    );
                     self.tape.ensure_streaming(is_48k);
                     self.last_tape_ts = ts;
                 }
@@ -327,6 +390,9 @@ impl Io for SpectrumBus {
                 0x40
             };
             (result | ear | 0xA0, None)
+        } else if self.model == MachineModel::TimexTc2048 && lo == 0xFF {
+            // Timex TC2048 SCLD video control register read (port $FF)
+            (self.port_ff, None)
         } else if self.model == MachineModel::Spectrum128k && (port & 0xC002) == 0xC000 {
             // AY-3-8912 register read (port 0xFFFD)
             (self.ay.read_register(), None)
@@ -354,6 +420,10 @@ impl Io for SpectrumBus {
                 self.beeper_events.push((ts, new_beeper));
             }
         }
+        if self.model == MachineModel::TimexTc2048 && lo == 0xFF {
+            // Timex TC2048 SCLD video mode / hi-res ink-paper / IRQ disable (port $FF)
+            self.port_ff = data;
+        }
         if self.model == MachineModel::Spectrum128k {
             if (port & 0x8002) == 0 {
                 // Memory paging port 0x7FFD
@@ -370,6 +440,9 @@ impl Io for SpectrumBus {
     }
 
     fn is_irq(&mut self, ts: i32) -> bool {
+        if self.model == MachineModel::TimexTc2048 && (self.port_ff & 0x40) != 0 {
+            return false;
+        }
         self.irq_pending && ts < self.model.int_duration()
     }
 
@@ -394,7 +467,9 @@ pub struct Spectrum48k {
     pub cpu: Z80NMOS,
     pub bus: SpectrumBus,
     pub frame_count: u64,
-    pub rgba_frame: Vec<u8>, // FULL_W * FULL_H * 4
+    pub rgba_frame: Vec<u8>, // fb_w * fb_h * 4 (304x240 standard/hi-colour, 608x240 TC2048 hi-res)
+    pub fb_w: usize,
+    pub fb_h: usize,
     pub audio_frame: Vec<f32>,
     pub last_loading_screen: Option<Vec<u8>>,
     pub best_loading_score: usize,
@@ -420,6 +495,8 @@ impl Spectrum48k {
             bus: SpectrumBus::new(model),
             frame_count: 0,
             rgba_frame: vec![0u8; FULL_W * FULL_H * 4],
+            fb_w: FULL_W,
+            fb_h: FULL_H,
             audio_frame: vec![0.0f32; SAMPLES_PER_FRAME],
             last_loading_screen: None,
             best_loading_score: 0,
@@ -443,6 +520,9 @@ impl Spectrum48k {
         self.cpu.reset();
         self.bus = SpectrumBus::new(model);
         self.frame_count = 0;
+        self.fb_w = FULL_W;
+        self.fb_h = FULL_H;
+        self.rgba_frame.resize(FULL_W * FULL_H * 4, 0);
         self.last_loading_screen = None;
         self.best_loading_score = 0;
         self.dc_prev_in = 0.0;
@@ -482,7 +562,10 @@ impl Spectrum48k {
         if self.bus.tape.stopped && !self.bus.tape.stopped_by_48k && self.bus.tape.has_more_blocks() {
             self.bus.tape.resume();
         }
-        let is_48k = self.bus.model == MachineModel::Spectrum48k;
+        let is_48k = matches!(
+            self.bus.model,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048
+        );
         // If the previous block has already delivered all data + terminating edge and is only sitting
         // in trailing silence, cleanly cut the silence short so Instaload / Fast-Forward can flash-load!
         if self.bus.flash_load_enabled
@@ -616,7 +699,7 @@ impl Spectrum48k {
         )
     }
 
-    /// Loads any `.tzx` tape using either `Instaload` (instant flash/turbo) or
+    /// Loads any `.tzx` or `.tap` tape using either `Instaload` (instant flash/turbo) or
     /// `OriginalTapeSpeed` (authentic 1x real-time cassette playback with optional tape audio).
     pub fn load_tzx_with_speed(
         &mut self,
@@ -628,15 +711,223 @@ impl Spectrum48k {
         tape_sound: bool,
         max_turbo_frames: usize,
     ) -> Result<BootOutcome, String> {
-        let parsed = parse_tzx(raw)?;
+        let parsed = parse_tape(file_name, raw)?;
         let model = force_model.unwrap_or_else(|| {
-            if detect_is_128k(file_name, rel_path, &parsed) {
+            if detect_is_tc2048(file_name, rel_path, &parsed) {
+                MachineModel::TimexTc2048
+            } else if detect_is_128k(file_name, rel_path, &parsed) {
                 MachineModel::Spectrum128k
             } else {
                 MachineModel::Spectrum48k
             }
         });
         self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames)
+    }
+
+    /// Loads any classic Spectrum file: `.tzx`, `.tap`, `.pzx`, `.csw`, `.blk`, `.z80`, `.sna`,
+    /// `.szx`, `.slt`, `.sp`, Interface 2 `.rom`/`.if2`, `+3` `.dsk`, `+D` `.mgt`/`.img`,
+    /// Microdrive `.mdr`, TR-DOS `.trd`/`.scl`, Opus `.opd`/`.opu`, Wafadrive `.wdr`, or `.zip`.
+    pub fn load_media_file(
+        &mut self,
+        file_name: &str,
+        rel_path: &str,
+        raw: &[u8],
+        force_model: Option<MachineModel>,
+        speed: LoadSpeedMode,
+        tape_sound: bool,
+        max_turbo_frames: usize,
+    ) -> Result<BootOutcome, String> {
+        // Transparently unwrap `.zip` containers containing a classic Spectrum file
+        if (raw.len() >= 4 && &raw[0..4] == b"PK\x03\x04")
+            || file_name.to_ascii_lowercase().ends_with(".zip")
+        {
+            let (inner_name, inner_bytes) = crate::formats::unwrap_zip_media(raw)?;
+            return self.load_media_file(
+                &inner_name,
+                rel_path,
+                &inner_bytes,
+                force_model,
+                speed,
+                tape_sound,
+                max_turbo_frames,
+            );
+        }
+
+        let fmt = MediaFormat::from_file_name(file_name);
+        let is_snap = (raw.len() >= 8 && &raw[0..4] == b"ZXST")
+            || (raw.len() >= 38 + 49_152 && &raw[0..2] == b"SP")
+            || fmt.map_or(false, |f| f.is_snapshot());
+        if is_snap {
+            let mut snap = parse_snapshot(file_name, raw)?;
+            if let Some(m) = force_model {
+                if m != MachineModel::SpectrumNext {
+                    snap.model = m;
+                }
+            }
+            return Ok(self.load_snapshot(&snap));
+        }
+
+        match fmt {
+            Some(MediaFormat::Rom) => {
+                let rom = crate::formats::parse_if2_rom(raw)?;
+                return Ok(self.load_interface2_rom(rom));
+            }
+            Some(MediaFormat::Mgt) | Some(MediaFormat::Img) => {
+                let is_img = fmt == Some(MediaFormat::Img);
+                match crate::formats::parse_mgt_or_img(raw, is_img)? {
+                    crate::formats::DecodedClassicMedia::Snapshot(mut snap) => {
+                        if let Some(m) = force_model {
+                            if m != MachineModel::SpectrumNext {
+                                snap.model = m;
+                            }
+                        }
+                        return Ok(self.load_snapshot(&snap));
+                    }
+                    crate::formats::DecodedClassicMedia::Tape(parsed, hint) => {
+                        let model = force_model
+                            .or(hint)
+                            .unwrap_or(MachineModel::Spectrum48k);
+                        return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+                    }
+                }
+            }
+            Some(MediaFormat::Dsk) => {
+                let parsed = crate::formats::parse_dsk(raw)?;
+                let model = force_model.unwrap_or(MachineModel::Spectrum128k);
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            Some(MediaFormat::Mdr) => {
+                let parsed = crate::formats::parse_mdr(raw)?;
+                let model = force_model.unwrap_or(MachineModel::Spectrum48k);
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            Some(MediaFormat::Trd) => {
+                let parsed = crate::formats::parse_trd(raw)?;
+                let model = force_model.unwrap_or_else(|| {
+                    if detect_is_128k(file_name, rel_path, &parsed) {
+                        MachineModel::Spectrum128k
+                    } else {
+                        MachineModel::Spectrum48k
+                    }
+                });
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            Some(MediaFormat::Scl) => {
+                let parsed = crate::formats::parse_scl(raw)?;
+                let model = force_model.unwrap_or_else(|| {
+                    if detect_is_128k(file_name, rel_path, &parsed) {
+                        MachineModel::Spectrum128k
+                    } else {
+                        MachineModel::Spectrum48k
+                    }
+                });
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            Some(MediaFormat::Opd) => {
+                let parsed = crate::formats::parse_opd(raw)?;
+                let model = force_model.unwrap_or(MachineModel::Spectrum48k);
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            Some(MediaFormat::Wdr) => {
+                let parsed = crate::formats::parse_wdr(raw)?;
+                let model = force_model.unwrap_or(MachineModel::Spectrum48k);
+                return self.boot_real_rom(&parsed, model, speed, tape_sound, max_turbo_frames);
+            }
+            _ => {}
+        }
+
+        self.load_tzx_with_speed(
+            file_name,
+            rel_path,
+            raw,
+            force_model,
+            speed,
+            tape_sound,
+            max_turbo_frames,
+        )
+    }
+
+    /// Boots a Sinclair Interface 2 16 KiB ROM cartridge directly at PC = 0x0000 on 48K hardware.
+    pub fn load_interface2_rom(&mut self, rom: Box<[u8; 16384]>) -> BootOutcome {
+        self.reset_model(MachineModel::Spectrum48k);
+        self.bus.custom_rom = Some(rom);
+        for _ in 0..16 {
+            self.run_frame_internal(false, false);
+        }
+        self.render_rgba();
+        BootOutcome {
+            model: Some(MachineModel::Spectrum48k),
+            loading_screen_rgba: None,
+            blocks_consumed: 0,
+            total_blocks: 0,
+            turbo_frames: 0,
+        }
+    }
+
+    /// Restores a parsed `.SNA`, `.Z80`, or `.SZX` snapshot directly into the live Z80 VM!
+    pub fn load_snapshot(&mut self, snap: &LoadedSnapshot) -> BootOutcome {
+        let model = if snap.model == MachineModel::SpectrumNext {
+            MachineModel::Spectrum128k
+        } else {
+            snap.model
+        };
+        self.reset_model(model);
+        self.bus.ram_banks = snap.ram_banks;
+        self.bus.border = snap.border & 0x07;
+        self.bus.border_start_of_frame = self.bus.border;
+        self.bus.port_ff = snap.port_ff;
+        if model == MachineModel::Spectrum128k {
+            self.bus.paging_locked = false;
+            self.bus.apply_port_7ffd(snap.port_7ffd);
+        }
+        if let Some(ref regs) = snap.ay_regs {
+            self.bus.ay.restore_state(snap.ay_selected, regs);
+        }
+
+        // Restore alternate register set first, then swap to main registers
+        self.cpu.ex_af_af();
+        self.cpu.set_acc((snap.af_alt >> 8) as u8);
+        self.cpu
+            .set_flags(CpuFlags::from_bits_truncate((snap.af_alt & 0xFF) as u8));
+        self.cpu.ex_af_af();
+
+        self.cpu.exx();
+        self.cpu.set_reg16(StkReg16::BC, snap.bc_alt);
+        self.cpu.set_reg16(StkReg16::DE, snap.de_alt);
+        self.cpu.set_reg16(StkReg16::HL, snap.hl_alt);
+        self.cpu.exx();
+
+        // Main registers
+        self.cpu.set_acc((snap.af >> 8) as u8);
+        self.cpu
+            .set_flags(CpuFlags::from_bits_truncate((snap.af & 0xFF) as u8));
+        self.cpu.set_reg16(StkReg16::BC, snap.bc);
+        self.cpu.set_reg16(StkReg16::DE, snap.de);
+        self.cpu.set_reg16(StkReg16::HL, snap.hl);
+        self.cpu.set_index16(Prefix::Xdd, snap.ix);
+        self.cpu.set_index16(Prefix::Yfd, snap.iy);
+        self.cpu.set_sp(snap.sp);
+        self.cpu.set_pc(snap.pc);
+        self.cpu.set_i(snap.i);
+        self.cpu.set_r(snap.r);
+        self.cpu.set_iffs(snap.iff1, snap.iff2);
+        self.cpu.set_im(match snap.im {
+            0 => InterruptMode::Mode0,
+            2 => InterruptMode::Mode2,
+            _ => InterruptMode::Mode1,
+        });
+        if snap.halted {
+            self.cpu.halt();
+        }
+
+        self.render_rgba();
+        BootOutcome {
+            model: Some(model),
+            loading_screen_rgba: None,
+            blocks_consumed: 0,
+            total_blocks: 0,
+            turbo_frames: 0,
+        }
     }
 
     /// Returns true while the tape deck is actively loading (streaming or waiting between blocks).
@@ -747,9 +1038,9 @@ impl Spectrum48k {
         self.bus.tape = TzxTapeDeck::from_parsed(parsed);
         let total_blocks = self.bus.tape.total_blocks();
 
-        // 1. Cold-boot the real Sinclair 48K or 128K ROM until RAM-CHECK completes and FRAMES ticks!
+        // 1. Cold-boot the real Sinclair 48K, TC2048, or 128K ROM until RAM-CHECK completes and FRAMES ticks!
         match model {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => {
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
                 for _ in 0..220 {
                     self.run_frame_internal(false, false);
                     if self.bus.read_byte(0x5C78) >= 8 {
@@ -915,7 +1206,10 @@ impl Spectrum48k {
         if self.bus.tape.streaming {
             let dt = frame_tstates - self.bus.last_tape_ts;
             if dt > 0 {
-                let is_48k = self.bus.model == MachineModel::Spectrum48k;
+                let is_48k = matches!(
+            self.bus.model,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048
+        );
                 let stop_for_flash = self.bus.flash_load_enabled && !self.bus.cpu_in_rom_ld_bytes;
                 if self.bus.record_ear_audio {
                     self.bus.tape.advance_with_events(
@@ -999,6 +1293,72 @@ impl Spectrum48k {
 
     pub fn render_rgba(&mut self) {
         let flash_invert = ((self.frame_count / 16) & 1) != 0;
+        let timex_mode = if self.bus.model == MachineModel::TimexTc2048 {
+            self.bus.port_ff & 0x07
+        } else {
+            0
+        };
+
+        // Timex TC2048 Hi-Res 512×192 monochrome mode (port $FF bits 2..0 == 6)
+        if timex_mode == 6 {
+            let need = HIRES_FULL_W * FULL_H * 4;
+            if self.rgba_frame.len() != need {
+                self.rgba_frame.resize(need, 0);
+            }
+            self.fb_w = HIRES_FULL_W;
+            self.fb_h = FULL_H;
+
+            let code = ((self.bus.port_ff >> 3) & 0x07) as usize;
+            let ink = ZX_PALETTE[code + 8];
+            let paper = ZX_PALETTE[(7 - code) + 8];
+            // On real TC2048 hardware, the Hi-Res border matches the paper colour.
+            for px in self.rgba_frame.chunks_exact_mut(4) {
+                px.copy_from_slice(&paper);
+            }
+
+            let bank5 = &self.bus.ram_banks[5];
+            for y in 0..SCREEN_H {
+                let third = (y >> 6) & 3;
+                let line_in_char = y & 7;
+                let char_row = (y >> 3) & 7;
+                let row_off = (third << 11) | (line_in_char << 8) | (char_row << 5);
+                let dst_y = y + BORDER_PX;
+
+                for col in 0..32usize {
+                    let even_bits = bank5[row_off + col];
+                    let odd_bits = bank5[0x2000 + row_off + col];
+                    let base_x = HIRES_BORDER_X + col * 16;
+
+                    for bit in 0..8usize {
+                        let px = if (even_bits & (0x80 >> bit)) != 0 {
+                            ink
+                        } else {
+                            paper
+                        };
+                        let dst = (dst_y * HIRES_FULL_W + base_x + bit) * 4;
+                        self.rgba_frame[dst..dst + 4].copy_from_slice(&px);
+                    }
+                    for bit in 0..8usize {
+                        let px = if (odd_bits & (0x80 >> bit)) != 0 {
+                            ink
+                        } else {
+                            paper
+                        };
+                        let dst = (dst_y * HIRES_FULL_W + base_x + 8 + bit) * 4;
+                        self.rgba_frame[dst..dst + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Standard 304×240 framebuffer (48K, 128K, TC2048 standard/screen-1/Hi-Colour)
+        let std_len = FULL_W * FULL_H * 4;
+        if self.rgba_frame.len() != std_len {
+            self.rgba_frame.resize(std_len, 0);
+        }
+        self.fb_w = FULL_W;
+        self.fb_h = FULL_H;
 
         if self.bus.border_events.is_empty() {
             // Fast path: static border color throughout the frame
@@ -1094,6 +1454,42 @@ impl Spectrum48k {
             }
         }
 
+        if timex_mode == 2 {
+            // Timex TC2048 Hi-Colour (Extended Colour) 256×192: 8×1 attribute bytes at 0x6000!
+            let bank5 = &self.bus.ram_banks[5];
+            for y in 0..SCREEN_H {
+                let third = (y >> 6) & 3;
+                let line_in_char = y & 7;
+                let char_row = (y >> 3) & 7;
+                let row_off = (third << 11) | (line_in_char << 8) | (char_row << 5);
+                let dst_y = y + BORDER_PX;
+
+                for col in 0..32usize {
+                    let bits = bank5[row_off + col];
+                    let attr = bank5[0x2000 + row_off + col];
+                    let bright = if (attr & 0x40) != 0 { 8 } else { 0 };
+                    let flash = (attr & 0x80) != 0 && flash_invert;
+                    let mut ink = ZX_PALETTE[(attr & 0x07) as usize + bright];
+                    let mut paper = ZX_PALETTE[((attr >> 3) & 0x07) as usize + bright];
+                    if flash {
+                        std::mem::swap(&mut ink, &mut paper);
+                    }
+
+                    let base_x = BORDER_PX + col * 8;
+                    for bit in 0..8usize {
+                        let px = if (bits & (0x80 >> bit)) != 0 {
+                            ink
+                        } else {
+                            paper
+                        };
+                        let dst = (dst_y * FULL_W + base_x + bit) * 4;
+                        self.rgba_frame[dst..dst + 4].copy_from_slice(&px);
+                    }
+                }
+            }
+            return;
+        }
+
         let screen = self.bus.active_screen_slice();
         for y in 0..SCREEN_H {
             let third = (y >> 6) & 3;
@@ -1128,8 +1524,20 @@ impl Spectrum48k {
         }
     }
 
-    /// Captures the active 256x192 screen (bank 5 or shadow bank 7) as RGBA8 bytes.
+    /// Captures the active 256x192 screen (including TC2048 Hi-Colour / Hi-Res thumbnails) as RGBA8 bytes.
     pub fn capture_screen_256x192_rgba(&self) -> Vec<u8> {
+        if self.bus.model == MachineModel::TimexTc2048 {
+            match self.bus.port_ff & 0x07 {
+                2 => return decode_timex_hicolour_rgba(&self.bus.ram_banks[5]),
+                6 => {
+                    return decode_timex_hires_256_rgba(
+                        &self.bus.ram_banks[5],
+                        (self.bus.port_ff >> 3) & 0x07,
+                    );
+                }
+                _ => {}
+            }
+        }
         decode_scr_rgba(self.bus.active_screen_slice())
     }
 
@@ -1138,7 +1546,9 @@ impl Spectrum48k {
             model: self.bus.model,
             cpu: self.cpu.clone(),
             ram_banks: self.bus.ram_banks,
+            custom_rom: self.bus.custom_rom.clone(),
             port_7ffd: self.bus.port_7ffd,
+            port_ff: self.bus.port_ff,
             paging_locked: self.bus.paging_locked,
             border: self.bus.border,
             ay: self.bus.ay.clone(),
@@ -1150,7 +1560,9 @@ impl Spectrum48k {
         self.bus.model = snap.model;
         self.cpu = snap.cpu.clone();
         self.bus.ram_banks = snap.ram_banks;
+        self.bus.custom_rom = snap.custom_rom.clone();
         self.bus.port_7ffd = snap.port_7ffd;
+        self.bus.port_ff = snap.port_ff;
         self.bus.ram_page = (snap.port_7ffd & 0x07) as usize;
         self.bus.screen_bank = if (snap.port_7ffd & 0x08) != 0 { 7 } else { 5 };
         self.bus.rom_bank = if (snap.port_7ffd & 0x10) != 0 { 1 } else { 0 };
@@ -1198,6 +1610,26 @@ impl Spectrum48k {
     /// Heuristic visual richness score of current VRAM (counts visible pixels + distinct colors,
     /// discounting plain white Sinclair ROM prompt screens!).
     pub fn screen_richness_score(&self) -> usize {
+        if self.bus.model == MachineModel::TimexTc2048 {
+            let mode = self.bus.port_ff & 0x07;
+            if mode == 6 {
+                let bank5 = &self.bus.ram_banks[5];
+                let non_zero = bank5[0..6144].iter().filter(|&&b| b != 0).count()
+                    + bank5[0x2000..0x2000 + 6144]
+                        .iter()
+                        .filter(|&&b| b != 0)
+                        .count();
+                return non_zero + 500;
+            } else if mode == 2 {
+                let bank5 = &self.bus.ram_banks[5];
+                let non_zero = bank5[0..6144].iter().filter(|&&b| b != 0).count();
+                let mut color_mask = 0u64;
+                for &a in &bank5[0x2000..0x2000 + 6144] {
+                    color_mask |= 1u64 << (a & 0x3F);
+                }
+                return non_zero + (color_mask.count_ones() as usize) * 60;
+            }
+        }
         let scr = self.bus.active_screen_slice();
         let mut visible_px_bytes = 0usize;
         let mut color_mask = 0u64;
@@ -1394,5 +1826,122 @@ mod tests {
 
         assert!(saw_pilot_stripes, "Expected authentic red/cyan pilot border stripes");
         assert!(saw_data_stripes, "Expected authentic blue/yellow data border stripes");
+    }
+
+    #[test]
+    fn timex_tc2048_hires_and_hicolour_modes_via_port_ff() {
+        let mut vm = Spectrum48k::new_with_model(MachineModel::TimexTc2048);
+
+        // 1. Hi-Colour (port $FF = 0x02): 8x1 attribute lines at 0x6000
+        vm.bus.write_io(0x00FF, 0x02, 0);
+        assert_eq!(vm.bus.read_io(0x00FF, 0).0, 0x02);
+        // Line 0 (y=0, offset 0x0000): all pixels set, red bright ink (0x42)
+        vm.bus.ram_banks[5][0x0000] = 0xFF;
+        vm.bus.ram_banks[5][0x2000] = 0x42; // bright red ink on black paper
+        // Line 1 (y=1, offset 0x0100): all pixels set, green bright ink (0x44)
+        vm.bus.ram_banks[5][0x0100] = 0xFF;
+        vm.bus.ram_banks[5][0x2100] = 0x44; // bright green ink on black paper
+        vm.render_rgba();
+        assert_eq!((vm.fb_w, vm.fb_h), (FULL_W, FULL_H));
+        let p0 = (BORDER_PX * FULL_W + BORDER_PX) * 4;
+        let p1 = ((BORDER_PX + 1) * FULL_W + BORDER_PX) * 4;
+        assert_eq!(&vm.rgba_frame[p0..p0 + 4], &ZX_PALETTE[10]); // Bright Red
+        assert_eq!(&vm.rgba_frame[p1..p1 + 4], &ZX_PALETTE[12]); // Bright Green
+
+        // 2. Hi-Res 512x192 (port $FF = 0x06 | (1 << 3) = 0x0E -> Blue ink on Yellow paper)
+        vm.bus.write_io(0x00FF, 0x0E, 0);
+        vm.bus.ram_banks[5][0x0000] = 0x80; // pixel x=0 (even byte, bit 7) = ink
+        vm.bus.ram_banks[5][0x2000] = 0x01; // pixel x=15 (odd byte, bit 0) = ink
+        vm.render_rgba();
+        assert_eq!((vm.fb_w, vm.fb_h), (HIRES_FULL_W, FULL_H));
+        let hr0 = (BORDER_PX * HIRES_FULL_W + HIRES_BORDER_X) * 4;
+        let hr1 = (BORDER_PX * HIRES_FULL_W + HIRES_BORDER_X + 1) * 4;
+        let hr15 = (BORDER_PX * HIRES_FULL_W + HIRES_BORDER_X + 15) * 4;
+        assert_eq!(&vm.rgba_frame[hr0..hr0 + 4], &ZX_PALETTE[9]);  // Bright Blue ink
+        assert_eq!(&vm.rgba_frame[hr1..hr1 + 4], &ZX_PALETTE[14]); // Bright Yellow paper
+        assert_eq!(&vm.rgba_frame[hr15..hr15 + 4], &ZX_PALETTE[9]); // Bright Blue ink
+
+        // 3. Bit 6 disables 50 Hz IRQ on TC2048
+        vm.bus.irq_pending = true;
+        assert!(vm.bus.is_irq(0));
+        vm.bus.write_io(0x00FF, 0x46, 0);
+        assert!(!vm.bus.is_irq(0));
+    }
+
+    #[test]
+    fn parse_tap_feeds_tzx_tape_deck() {
+        // Construct a valid 2-block .TAP (19-byte header + 5-byte data)
+        let mut tap = Vec::new();
+        let mut hdr = vec![0x00u8; 19];
+        hdr[0] = 0x00; // header flag
+        hdr[1] = 0x03; // CODE
+        hdr[2..12].copy_from_slice(b"COBRA     ");
+        hdr[12..14].copy_from_slice(&3u16.to_le_bytes()); // len = 3
+        hdr[14..16].copy_from_slice(&0x8000u16.to_le_bytes()); // load addr
+        let mut chk = 0u8;
+        for &b in &hdr[..18] {
+            chk ^= b;
+        }
+        hdr[18] = chk;
+        tap.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        tap.extend_from_slice(&hdr);
+
+        let data = vec![0xFF, 0x11, 0x22, 0x33, 0xFF ^ 0x11 ^ 0x22 ^ 0x33];
+        tap.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        tap.extend_from_slice(&data);
+
+        let parsed = crate::tzx::parse_tap(&tap).expect("valid TAP");
+        assert_eq!(parsed.blocks.len(), 2);
+        assert_eq!(parsed.code_blocks.len(), 1);
+        assert_eq!(parsed.code_blocks[0].name, "COBRA");
+        assert_eq!(parsed.code_blocks[0].load_addr, 0x8000);
+        assert_eq!(parsed.code_blocks[0].data, vec![0x11, 0x22, 0x33]);
+
+        let mut deck = TzxTapeDeck::from_parsed(&parsed);
+        assert_eq!(deck.total_blocks(), 2);
+        assert!(deck.can_flash_load(true));
+        let b0 = deck.pop_flash_load_block(true).unwrap();
+        assert_eq!(b0[0], 0x00);
+        let b1 = deck.pop_flash_load_block(true).unwrap();
+        assert_eq!(b1[0], 0xFF);
+        assert!(!deck.has_more_blocks());
+    }
+
+    #[test]
+    fn load_media_file_restores_sna_and_executes_z80_code() {
+        // Build a 48K SNA whose Z80 code at 0x8000 writes 0xAA to 0x4000 and HALTs:
+        //   3E AA      LD A, 0xAA
+        //   32 00 40   LD (0x4000), A
+        //   76         HALT
+        let mut raw = vec![0u8; 49_179];
+        raw[19] = 0x04; // IFF2
+        raw[23] = 0xFE;
+        raw[24] = 0xFF; // SP = 0xFFFE
+        raw[25] = 1;    // IM 1
+        raw[26] = 1;    // Blue border
+        // Stack holds PC = 0x8000 at 0xFFFE..0xFFFF (bank 0 offset 0x3FFE)
+        raw[27 + 32768 + 0x3FFE] = 0x00;
+        raw[27 + 32768 + 0x3FFF] = 0x80;
+        // Code at 0x8000 (bank 2 offset 0)
+        let code = [0x3Eu8, 0xAA, 0x32, 0x00, 0x40, 0x76];
+        raw[27 + 16384..27 + 16384 + code.len()].copy_from_slice(&code);
+
+        let mut vm = Spectrum48k::new();
+        let out = vm
+            .load_media_file(
+                "demo.sna",
+                "demo.sna",
+                &raw,
+                None,
+                LoadSpeedMode::Instaload,
+                false,
+                0,
+            )
+            .expect("load SNA");
+        assert_eq!(out.model, Some(MachineModel::Spectrum48k));
+        assert_eq!(vm.cpu.get_pc(), 0x8000);
+        vm.run_frame();
+        assert_eq!(vm.bus.read_byte(0x4000), 0xAA);
+        assert_eq!(vm.bus.border, 1);
     }
 }

@@ -5,6 +5,30 @@ All notable changes to **Speccy** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-27
+
+### Added
+- **Expanded 48K, 128K, TC2048 & Next Format Support**:
+  - **Tapes**: `.TAP`, `.PZX`, `.CSW` (v1 & v2, plus TZX block `0x18`), and `.BLK` alongside `.TZX`.
+  - **Snapshots**: `.Z80` (v1/v2/v3), `.SNA`/`.SNX` (48K & 128K), `.SZX` (with zlib RAM pages & SCLD), `.SP`, and `.SLT`.
+  - **Cartridges & Disks**: Sinclair Interface 2 `.ROM`/`.IF2` (16 KiB direct ROM slot), `+3` `.DSK` (Standard & Extended), `+D` `.MGT`/`.IMG` (snapshots + BASIC/CODE), Microdrive `.MDR`, TR-DOS `.TRD`/`.SCL`, Opus Discovery `.OPD`/`.OPU`, and Wafadrive `.WDR`.
+  - **Transparent `.ZIP` Support**: Fast central-directory peek during vault scanning and automatic extraction on launch/preview (including zipped `.NEX` archives with sibling esxDOS asset files).
+  - **Automatic Non-Game Filtering**: Vault scanner automatically skips non-game folders (`Adventure Flyers`, `Adverts`, `Manuals`, `Maps`, `MP3`, `Newsletters`, `PC Disks`, `Inlays`, `Scans`, `Magazines`, etc.) and non-Spectrum files (`.pdf`, `.jpg`, `.mp3`, etc.).
+- **Timex TC2048 Machine Mode**: Full SCLD port `$FF` video modes in the ULA renderer (512x192 Hi-Res at 608x240, 256x192 8x1 Hi-Colour, Screen 1 at `0x6000`, and IRQ suppress bit 6), with dedicated `TC2048` machine filter and switcher.
+- **New This Week Library Tab (ZXInfo API)**:
+  - Live feed from `api.zxinfo.dk` with on-disk caching, platform info/filters, and direct **Spectrum Computing** & **ZXInfo** links.
+  - One-click **Download** from both Spectrum Computing (ZXDB) and free **Itch.io** releases, plus a **Download All** batch queue with progress bar.
+  - Automatic paid-game detection on Itch.io that switches the action button to an amber **Buy** button with price display.
+- **ZX Spectrum Next Developer Loop**: Watch a project folder via `notify`, auto-rebuild with `sjasmplus` or `asm198x` on file changes, and hot-load the compiled `.nex` directly into embedded `jnext`.
+- **Edition & Version Tracking**: Detects version upgrades across multi-edition titles (e.g. `v1.0 -> v1.1`, `beta -> final`), persists play history, and displays a "Newer version available" badge on game cards.
+- **Library Storage Mode (Pointer vs. Copy to Library)**: Toggle in **Settings -> Vault Folders** to either keep games in their original folders (pointers only) or incrementally copy playable 48K/128K/TC2048/Next games into a customizable Speccy Library folder (defaulting to `<Speccy install dir>\library`), with native **Browse** folder pickers (`rfd`) on all folder inputs.
+- **ModernUI & Settings / Dependency Manager**: Upgraded to `asteng88/ModernUI` (11 themes, 784+ Fluent Duotone SVG icons), added an in-app **Settings & Dependency Manager** with live version inspection, one-click updates, streaming output log, and `scripts/update_deps.ps1` offline fallback.
+
+### Fixed
+- **Per-Button Hover Highlight Isolation**: Keyed Fluent button, switch, and chip hover animations on per-instance `resp.id` (plus per-card `push_id`), preventing hover highlights from activating across multiple cards with identical button labels.
+- **UTF-8 Emoji Safety**: Guarded string slicing in the Itch.io HTML scraper and dependency version parser against multi-byte UTF-8 character boundaries (such as flag emojis).
+- **External Browser Links on Windows**: Enabled `eframe` `"links"` and added direct Windows Shell URL launching (`rundll32.exe url.dll,FileProtocolHandler`) so external game and Spectrum Computing links always open reliably.
+
 ## [1.0.1] - 2026-11-28
 
 ### Changed

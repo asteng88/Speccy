@@ -10,7 +10,8 @@
 //! - Lock-free compact JSON snapshots written outside locks
 //! - Background scanner automatically yields during active gameplay and idles at 0% CPU when done
 
-use crate::spectrum::{MachineModel, Spectrum48k};
+use crate::snapshot::{extract_snapshot_screen_rgba, MediaFormat};
+use crate::spectrum::{LoadSpeedMode, MachineModel, Spectrum48k};
 use crate::tzx::extract_fast_scr_rgba;
 use crate::vault::{TapeEdition, VaultCatalog};
 use serde::{Deserialize, Serialize};
@@ -443,10 +444,16 @@ pub fn scan_tzx_loading_and_gameplay(
 > {
     let raw = read_edition_bytes_shared(ed)?;
     if ed.is_next {
-        let loading_result = crate::next::extract_nex_loading_screen_rgba(&raw)
+        let is_zip = MediaFormat::from_file_name(&ed.file_name) == Some(MediaFormat::Zip);
+        let (nex_path, nex_bytes) = if is_zip {
+            crate::formats::materialize_next_zip(Path::new(&ed.full_path), &resolve_media_dir())?
+        } else {
+            (PathBuf::from(&ed.full_path), raw)
+        };
+        let loading_result = crate::next::extract_nex_loading_screen_rgba(&nex_bytes)
             .map(|(w, h, rgba)| (w, h, rgba, "nex_load"));
         let mut vm = crate::next::NextVm::new();
-        vm.load_nex(Path::new(&ed.full_path), true)?;
+        vm.load_nex(&nex_path, true)?;
 
         let mut best_score = 0usize;
         let mut best_gp: Option<(u32, u32, Vec<u8>, &'static str)> = None;
@@ -470,11 +477,71 @@ pub fn scan_tzx_loading_and_gameplay(
         return Ok((MachineModel::SpectrumNext, true, loading_result, best_gp));
     }
 
-    let fast_scr = extract_fast_scr_rgba(&raw);
+    // Transparently unwrap `.zip` archives for classic 48K/128K/TC2048 files
+    let (eff_name, eff_raw) = if MediaFormat::from_file_name(&ed.file_name) == Some(MediaFormat::Zip) {
+        crate::formats::unwrap_zip_media(&raw)?
+    } else {
+        (ed.file_name.clone(), raw)
+    };
+    let eff_fmt = MediaFormat::from_file_name(&eff_name);
+
+    let is_snapshot = (eff_raw.len() >= 8 && &eff_raw[0..4] == b"ZXST")
+        || eff_fmt.map_or(false, |f| f.is_snapshot());
+    let is_cartridge = eff_fmt.map_or(false, |f| f.is_cartridge());
+
+    if is_snapshot || is_cartridge {
+        let mut vm = Spectrum48k::new();
+        let outcome = vm.load_media_file(
+            &eff_name,
+            &ed.rel_path,
+            &eff_raw,
+            None,
+            LoadSpeedMode::Instaload,
+            false,
+            0,
+        )?;
+        let used_model = outcome.model.unwrap_or(vm.model());
+        let initial_scr = if is_snapshot {
+            extract_snapshot_screen_rgba(&eff_name, &eff_raw)
+                .unwrap_or_else(|| vm.capture_screen_256x192_rgba())
+        } else {
+            vm.capture_screen_256x192_rgba()
+        };
+        let frames = if is_cartridge { 40 } else { 16 };
+        for _ in 0..frames {
+            vm.run_frame_internal(false, false);
+        }
+        let after_scr = vm.capture_screen_256x192_rgba();
+        let gp = if vm.screen_richness_score() >= 80 {
+            after_scr
+        } else {
+            initial_scr
+        };
+        let src_tag = if is_cartridge {
+            "if2_rom_boot"
+        } else {
+            "snapshot_screen"
+        };
+        return Ok((used_model, true, None, Some((256, 192, gp, src_tag))));
+    }
+
+    let fast_scr = if matches!(eff_fmt, Some(MediaFormat::Tzx) | Some(MediaFormat::Tap) | None) {
+        extract_fast_scr_rgba(&eff_raw)
+    } else {
+        None
+    };
 
     let mut vm = Spectrum48k::new();
-    let mut outcome = vm.load_tzx_with_options(&ed.file_name, &ed.rel_path, &raw, None, max_turbo_frames)?;
-    let mut used_model = outcome.model.unwrap_or(MachineModel::Spectrum48k);
+    let mut outcome = vm.load_media_file(
+        &eff_name,
+        &ed.rel_path,
+        &eff_raw,
+        None,
+        LoadSpeedMode::Instaload,
+        false,
+        max_turbo_frames,
+    )?;
+    let mut used_model = outcome.model.unwrap_or(vm.model());
 
     for _ in 0..80 {
         vm.run_frame_internal(false, false);
@@ -482,15 +549,19 @@ pub fn scan_tzx_loading_and_gameplay(
 
     if vm.screen_richness_score() < 120 && outcome.blocks_consumed <= 2 {
         let alt = match used_model {
-            MachineModel::Spectrum48k | MachineModel::SpectrumNext => MachineModel::Spectrum128k,
+            MachineModel::Spectrum48k | MachineModel::TimexTc2048 | MachineModel::SpectrumNext => {
+                MachineModel::Spectrum128k
+            }
             MachineModel::Spectrum128k => MachineModel::Spectrum48k,
         };
         let mut alt_vm = Spectrum48k::new();
-        if let Ok(alt_out) = alt_vm.load_tzx_with_options(
-            &ed.file_name,
+        if let Ok(alt_out) = alt_vm.load_media_file(
+            &eff_name,
             &ed.rel_path,
-            &raw,
+            &eff_raw,
             Some(alt),
+            LoadSpeedMode::Instaload,
+            false,
             max_turbo_frames,
         ) {
             for _ in 0..80 {
@@ -888,16 +959,27 @@ impl BackgroundMediaScanner {
                         // First try ultra-fast 0.2ms direct TZX/NEX block extraction (no CPU needed!)
                         if let Ok(raw) = read_edition_bytes_shared(ed) {
                             if ed.is_next {
-                                if let Some((w, h, rgba)) = crate::next::extract_nex_loading_screen_rgba(&raw) {
-                                    st.upsert_media(
-                                        ed,
-                                        MachineModel::SpectrumNext,
-                                        true,
-                                        Some((w, h, rgba.as_slice(), "nex_load")),
-                                        None,
-                                    );
-                                    count += 1;
-                                    continue;
+                                let nex_bytes_opt = if MediaFormat::from_file_name(&ed.file_name)
+                                    == Some(MediaFormat::Zip)
+                                {
+                                    crate::formats::unwrap_zip_media(&raw).ok().map(|(_, b)| b)
+                                } else {
+                                    Some(raw)
+                                };
+                                if let Some(nb) = nex_bytes_opt {
+                                    if let Some((w, h, rgba)) =
+                                        crate::next::extract_nex_loading_screen_rgba(&nb)
+                                    {
+                                        st.upsert_media(
+                                            ed,
+                                            MachineModel::SpectrumNext,
+                                            true,
+                                            Some((w, h, rgba.as_slice(), "nex_load")),
+                                            None,
+                                        );
+                                        count += 1;
+                                        continue;
+                                    }
                                 }
                             } else if let Some(rgba) = extract_fast_scr_rgba(&raw) {
                                 let model = st

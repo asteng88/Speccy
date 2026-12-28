@@ -3,13 +3,22 @@
 //! CRT scanlines, input mapping, browse/preview mode, selected house/letter, panel collapse states,
 //! background scanner pause state, and per-`.tzx` 48K/128K machine overrides on every launch.
 
+use crate::next_dev::NextDevConfig;
 use crate::media::resolve_media_dir;
 use crate::spectrum::{LoadSpeedMode, MachineModel};
-use modernrust::ThemePreset;
+use modernrust::{IconStyle, ThemePreset};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+
+/// Tracks the last played edition/version of a game so Speccy can flag newer versions in the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedVersion {
+    pub last_played_file: String,
+    pub last_played_version: String,
+    pub latest_known_version: String,
+}
 
 const SETTINGS_VERSION: u32 = 1;
 
@@ -18,6 +27,9 @@ fn default_version() -> u32 {
 }
 fn default_theme() -> String {
     "FluentDark".to_string()
+}
+fn default_icon_style() -> String {
+    "duotone".to_string()
 }
 fn default_true() -> bool {
     true
@@ -33,6 +45,7 @@ pub enum MachineFilter {
     Both,
     Only48k,
     Only128k,
+    OnlyTc2048,
     OnlyNext,
 }
 
@@ -46,6 +59,12 @@ fn default_tzx_vault_path() -> String {
 
 fn default_next_vault_path() -> String {
     crate::vault::DEFAULT_NEXT_ROOT.to_string()
+}
+
+fn default_library_path() -> String {
+    crate::vault::resolve_default_library_dir()
+        .to_string_lossy()
+        .to_string()
 }
 
 fn default_key_bindings_path() -> String {
@@ -82,6 +101,8 @@ pub struct UserSettings {
     pub version: u32,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_icon_style")]
+    pub icon_style: String,
     #[serde(default = "default_load_speed")]
     pub load_speed: LoadSpeedMode,
     #[serde(default = "default_true")]
@@ -119,6 +140,13 @@ pub struct UserSettings {
     /// Folder scanned for ZX Spectrum Next `.nex` games (default `E:\TZX Vault\Next`).
     #[serde(default = "default_next_vault_path")]
     pub next_vault_path: String,
+    /// When `false` (default), Speccy keeps games in their original storage folders (pointer only).
+    /// When `true`, Speccy copies playable games into `library_path` and indexes/runs from there.
+    #[serde(default)]
+    pub copy_to_library: bool,
+    /// Managed Library folder used when `copy_to_library` is enabled (defaults to `<Speccy install dir>\library`).
+    #[serde(default = "default_library_path")]
+    pub library_path: String,
     /// Folder containing per-game `.md` key-bindings documentation (auto-installed on initial setup).
     #[serde(default = "default_key_bindings_path")]
     pub key_bindings_path: String,
@@ -128,9 +156,15 @@ pub struct UserSettings {
     /// When enabled, automatically applies verified entry-code bypass POKEs once tape loading finishes.
     #[serde(default)]
     pub auto_bypass_protection: bool,
-    /// Per-TZX manual machine override chosen by the user (`F6` or Edition Picker `Play 48K`/`Play 128K`).
+    /// Per-TZX manual machine override chosen by the user (`F6` or Edition Picker `Play 48K`/`Play 128K`/`Play TC2048`).
     #[serde(default)]
     pub preferred_models: HashMap<String, MachineModel>,
+    /// Next Developer Loop configuration (watched folder, assembler, entry .asm, output .nex).
+    #[serde(default)]
+    pub next_dev: NextDevConfig,
+    /// Per-game edition/version history keyed by normalized game title for "Newer version available" badges.
+    #[serde(default)]
+    pub tracked_versions: HashMap<String, TrackedVersion>,
 }
 
 impl Default for UserSettings {
@@ -138,6 +172,7 @@ impl Default for UserSettings {
         Self {
             version: SETTINGS_VERSION,
             theme: default_theme(),
+            icon_style: default_icon_style(),
             load_speed: default_load_speed(),
             tape_sound: true,
             audio_muted: false,
@@ -155,10 +190,14 @@ impl Default for UserSettings {
             first_run_notice_shown: false,
             tzx_vault_path: default_tzx_vault_path(),
             next_vault_path: default_next_vault_path(),
+            copy_to_library: false,
+            library_path: default_library_path(),
             key_bindings_path: default_key_bindings_path(),
             code_sheets_path: default_code_sheets_path(),
             auto_bypass_protection: false,
             preferred_models: HashMap::new(),
+            next_dev: NextDevConfig::default(),
+            tracked_versions: HashMap::new(),
         }
     }
 }
@@ -194,30 +233,15 @@ impl UserSettings {
     }
 
     pub fn theme_preset(&self) -> ThemePreset {
-        match self.theme.to_ascii_lowercase().as_str() {
-            "fluentlight" | "fluent_light" | "light" => ThemePreset::FluentLight,
-            "fluentdark" | "fluent_dark" | "dark" => ThemePreset::FluentDark,
-            "cosmo" => ThemePreset::Cosmo,
-            "darkly" => ThemePreset::Darkly,
-            "cyborg" => ThemePreset::Cyborg,
-            "minty" => ThemePreset::Minty,
-            "dracula" => ThemePreset::Dracula,
-            "obsidianpaper" | "obsidian_paper" | "obsidian" => ThemePreset::ObsidianPaper,
-            _ => ThemePreset::FluentDark,
-        }
+        ThemePreset::from_name(&self.theme).unwrap_or(ThemePreset::FluentDark)
     }
 
     pub fn theme_key(preset: ThemePreset) -> &'static str {
-        match preset {
-            ThemePreset::FluentLight => "FluentLight",
-            ThemePreset::FluentDark => "FluentDark",
-            ThemePreset::Cosmo => "Cosmo",
-            ThemePreset::Darkly => "Darkly",
-            ThemePreset::Cyborg => "Cyborg",
-            ThemePreset::Minty => "Minty",
-            ThemePreset::Dracula => "Dracula",
-            ThemePreset::ObsidianPaper => "ObsidianPaper",
-        }
+        preset.id()
+    }
+
+    pub fn icon_style_enum(&self) -> IconStyle {
+        IconStyle::from_name(&self.icon_style).unwrap_or(IconStyle::Duotone)
     }
 }
 
@@ -239,6 +263,8 @@ mod tests {
         s.house_sort = HouseSortMode::NameDesc;
         s.tzx_vault_path = r"D:\Games\Tzx".to_string();
         s.next_vault_path = r"D:\Games\Next".to_string();
+        s.copy_to_library = true;
+        s.library_path = r"C:\Speccy\library".to_string();
         s.key_bindings_path = r"D:\Games\key_bindings".to_string();
         s.code_sheets_path = r"D:\Games\code_sheets".to_string();
         s.auto_bypass_protection = true;
