@@ -5,6 +5,12 @@
 #include "core/log.h"
 #include "core/screenshot.h"
 #include "input/joystick_dispatcher.h"
+#if !defined(_WIN32)
+#include "core/sdcard_provisioner.h"
+#include "core/sha256_stream.h"
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -49,6 +55,48 @@ std::string auto_screenshot_path(const std::string&, ScreenshotFormat, std::time
 std::string default_quick_screenshot_dir() { return {}; }
 
 void JoystickDispatcher::set_cursor_bit(int, CursorBit, bool) {}
+
+#if !defined(_WIN32)
+// Zero-dependency POSIX (Linux/macOS) sdcard::* implementation using jnext's own
+// portable Sha256Stream so embedded builds do not require libcurl or OpenSSL.
+namespace sdcard {
+
+bool http_download(const std::string&, const std::string&, const ProgressFn&,
+                   std::string& err, const DownloadTimings&) {
+    err = "SD-card HTTP download is disabled in embedded Speccy build";
+    return false;
+}
+
+std::string transport_reason(long) {
+    return "SD-card HTTP download is disabled in embedded Speccy build";
+}
+
+std::string sha256_hex(const std::vector<uint8_t>& bytes) {
+    Sha256Stream s;
+    s.update(bytes.data(), bytes.size());
+    return s.final_hex();
+}
+
+std::string sha256_file(const std::string& path) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) return {};
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return {};
+    Sha256Stream s;
+    std::vector<uint8_t> buf(1 << 16);
+    for (;;) {
+        f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize n = f.gcount();
+        if (n > 0) s.update(buf.data(), static_cast<size_t>(n));
+        if (f.bad()) return {};
+        if (f.eof()) break;
+        if (f.fail()) return {};
+    }
+    return s.final_hex();
+}
+
+}  // namespace sdcard
+#endif
 
 // ---------------------------------------------------------------------------
 // NextVm opaque wrapper around untouched jnext::Emulator

@@ -91,12 +91,13 @@ fn should_exclude_cpp(path: &Path, is_windows: bool) -> bool {
     ) {
         return true;
     }
-    // Skip non-Windows platform files on Windows (and vice-versa)
+    // Skip platform-specific files that require external libcurl / Emscripten / Win32 APIs.
+    // On non-Windows we provide zero-dependency sdcard::* stubs using jnext's sha256_stream.h in next_bridge.cpp.
+    if name.ends_with("_curl.cpp") || name.ends_with("_web.cpp") {
+        return true;
+    }
     if is_windows {
-        if name.ends_with("_posix.cpp")
-            || name.ends_with("_curl.cpp")
-            || name.ends_with("_web.cpp")
-        {
+        if name.ends_with("_posix.cpp") {
             return true;
         }
     } else if name.ends_with("_win.cpp") {
