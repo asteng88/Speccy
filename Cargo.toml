@@ -15,7 +15,7 @@ cpal = "0.15"
 libz-sys = { version = "1", features = ["static"] }
 flate2 = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "cookies"] }
-notify = "8"
+notify = "9"
 rfd = "0.15"
 
 [build-dependencies]
